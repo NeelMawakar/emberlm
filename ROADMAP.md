@@ -7,7 +7,7 @@ Work goes in order. Each item ships with tests and documentation. The project is
 - [x] **Foundation.** CMake project, Catch2, CI with address and undefined-behavior sanitizers.
 - [x] **Reference models.** A script that trains a small and a tiny model on public domain text, and exports weights, tokenizer and per-layer reference outputs.
 - [x] **Tensor kernels.** Matrix multiply, softmax, normalization and activation, in scalar and AVX2 versions tested against each other.
-- [ ] **Forward pass.** Memory-mapped weights and a full transformer that matches the PyTorch reference layer by layer.
+- [x] **Forward pass.** Memory-mapped weights and a full transformer that matches the PyTorch reference layer by layer.
 - [ ] **Generation.** Byte-pair tokenizer, KV cache, and greedy, temperature and top-p sampling. Cached and uncached results must match.
 - [ ] **Quantization.** 8-bit and 4-bit weights, with speed, memory and perplexity beside full precision.
 - [ ] **Threads.** Parallel kernels, clean under the thread sanitizer, with scaling measured.

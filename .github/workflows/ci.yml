@@ -33,3 +33,21 @@ jobs:
           .venv/bin/pip install numpy pytest torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       - name: Test
         run: .venv/bin/python -m pytest -q tests_py
+  forward-pass:
+    # Builds the PyTorch reference models (barely trained: the test checks agreement, not quality)
+    # and requires the C++ forward pass to match them. Built with AddressSanitizer + UBSan.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Python packages
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+      - name: Build reference models
+        run: .venv/bin/python -m reference.build --out build/reference --steps-scale 0.05
+      - name: Build
+        run: |
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DEMBER_SANITIZE=address
+          cmake --build build-asan -j 4
+      - name: Test against the reference
+        run: EMBER_REQUIRE_REFERENCE=1 EMBER_REFERENCE_DIR=build/reference ctest --test-dir build-asan --output-on-failure
