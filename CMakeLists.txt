@@ -25,7 +25,7 @@ elseif(NOT EMBER_SANITIZE STREQUAL "")
   message(FATAL_ERROR "EMBER_SANITIZE must be empty, address or thread")
 endif()
 
-add_library(ember src/version.cpp src/tensor.cpp src/kernels.cpp src/kernels_scalar.cpp src/kernels_avx2.cpp src/container.cpp src/model.cpp)
+add_library(ember src/version.cpp src/tensor.cpp src/kernels.cpp src/kernels_scalar.cpp src/kernels_avx2.cpp src/container.cpp src/model.cpp src/tokenizer.cpp src/sampler.cpp src/generate.cpp)
 target_include_directories(ember PUBLIC include)
 target_link_libraries(ember PRIVATE ember_warnings)
 
@@ -36,6 +36,9 @@ if(DEFINED _san)
   target_link_options(ember PUBLIC ${_san})
 endif()
 
+add_executable(ember_gen tools/ember_gen.cpp)
+target_link_libraries(ember_gen PRIVATE ember ember_warnings)
+
 if(EMBER_BUILD_TESTS)
   include(FetchContent)
   FetchContent_Declare(Catch2
@@ -43,7 +46,7 @@ if(EMBER_BUILD_TESTS)
     GIT_TAG v3.5.2)
   FetchContent_MakeAvailable(Catch2)
   enable_testing()
-  add_executable(ember_tests tests/test_version.cpp tests/test_tensor.cpp tests/test_kernels.cpp tests/test_container.cpp tests/test_model.cpp)
+  add_executable(ember_tests tests/test_version.cpp tests/test_tensor.cpp tests/test_kernels.cpp tests/test_container.cpp tests/test_model.cpp tests/test_tokenizer.cpp tests/test_sampler.cpp tests/test_generate.cpp)
   target_link_libraries(ember_tests PRIVATE ember ember_warnings Catch2::Catch2WithMain)
   add_test(NAME ember_tests COMMAND ember_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

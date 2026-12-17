@@ -72,16 +72,37 @@ Model Model::from_container(Container c) {
   return m;
 }
 
+KVCache::KVCache(const Config& cfg, std::size_t capacity) : cfg_(cfg), cap_(capacity == 0 ? cfg.max_seq : capacity) {
+  if (cap_ > cfg.max_seq) throw std::invalid_argument("cache capacity exceeds max_seq");
+  const std::size_t n = cfg.n_layers * cfg.n_heads * cap_ * cfg.head_dim();
+  k_.assign(n, 0.0f);
+  v_.assign(n, 0.0f);
+}
+
+void KVCache::truncate(std::size_t n) {
+  if (n > len_) throw std::invalid_argument("cannot truncate a cache beyond its length");
+  len_ = n;
+}
+
 Tensor Model::forward(std::span<const std::int32_t> ids, const Trace& trace) const {
+  if (ids.empty() || ids.size() > cfg_.max_seq) throw std::invalid_argument("sequence length must be in 1..max_seq");
+  KVCache cache(cfg_, ids.size());
+  return forward(ids, cache, trace);
+}
+
+Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const Trace& trace) const {
   const Config& g = cfg_;
   const std::size_t T = ids.size(), D = g.dim, H = g.n_heads, hd = g.head_dim(), half = hd / 2;
-  if (T == 0 || T > g.max_seq) throw std::invalid_argument("sequence length must be in 1..max_seq");
+  const std::size_t start = cache.len_, cap = cache.cap_;
+  if (cache.cfg_.dim != g.dim || cache.cfg_.n_layers != g.n_layers || cache.cfg_.n_heads != g.n_heads || cache.cfg_.max_seq != g.max_seq)
+    throw std::invalid_argument("cache was made for a different model");
+  if (T == 0 || T > cap - start) throw std::invalid_argument("sequence does not fit in the cache");
   for (auto id : ids)
     if (id < 0 || static_cast<std::size_t>(id) >= g.vocab) throw std::invalid_argument("token id out of range");
 
   Tensor x({T, D}), h({T, D}), q({T, D}), k({T, D}), v({T, D}), att({T, D}), proj({T, D});
   Tensor gate({T, g.ffn}), up({T, g.ffn}), down({T, D});
-  std::vector<float> kh(H * T * hd), vh(H * T * hd), scores(T);  // keys and values, head-major
+  std::vector<float> scores(start + T);
   const auto emit = [&](std::string_view name, const Tensor& t) { if (trace) trace(name, t); };
 
   for (std::size_t t = 0; t < T; ++t)
@@ -93,8 +114,9 @@ Tensor Model::forward(std::span<const std::int32_t> ids, const Trace& trace) con
     for (std::size_t t = 0; t < T; ++t)
       for (std::size_t hh = 0; hh < H; ++hh) {
         float* p = a + t * D + hh * hd;
+        const std::size_t pos = start + t;
         for (std::size_t i = 0; i < half; ++i) {
-          const float c = rope_cos_[t * half + i], s = rope_sin_[t * half + i];
+          const float c = rope_cos_[pos * half + i], s = rope_sin_[pos * half + i];
           const float x1 = p[2 * i], x2 = p[2 * i + 1];
           p[2 * i] = x1 * c - x2 * s;
           p[2 * i + 1] = x1 * s + x2 * c;
@@ -112,24 +134,27 @@ Tensor Model::forward(std::span<const std::int32_t> ids, const Trace& trace) con
     kernels::matmul_nt(h.data(), L.wv.data(), v.data(), T, D, D);
     rope(q.data());
     rope(k.data());
+    // append this layer's new keys and values to the cache, head-major
+    float* const kc = cache.k_.data() + li * H * cap * hd;
+    float* const vc = cache.v_.data() + li * H * cap * hd;
     for (std::size_t hh = 0; hh < H; ++hh)
       for (std::size_t t = 0; t < T; ++t) {
-        std::memcpy(&kh[(hh * T + t) * hd], k.data() + t * D + hh * hd, hd * sizeof(float));
-        std::memcpy(&vh[(hh * T + t) * hd], v.data() + t * D + hh * hd, hd * sizeof(float));
+        std::memcpy(&kc[(hh * cap + start + t) * hd], k.data() + t * D + hh * hd, hd * sizeof(float));
+        std::memcpy(&vc[(hh * cap + start + t) * hd], v.data() + t * D + hh * hd, hd * sizeof(float));
       }
 
-    // causal attention: query t sees keys 0..t, so the softmax row has t + 1 entries
+    // causal attention: the query at position start + t sees keys 0..start + t, so the softmax row has start + t + 1 entries
     for (std::size_t hh = 0; hh < H; ++hh)
       for (std::size_t t = 0; t < T; ++t) {
-        const std::size_t n = t + 1;
-        kernels::matmul_nt(q.data() + t * D + hh * hd, &kh[hh * T * hd], scores.data(), 1, n, hd);
+        const std::size_t n = start + t + 1;
+        kernels::matmul_nt(q.data() + t * D + hh * hd, &kc[hh * cap * hd], scores.data(), 1, n, hd);
         for (std::size_t j = 0; j < n; ++j) scores[j] *= scale;
         kernels::softmax_rows(scores.data(), 1, n);
         float* out = att.data() + t * D + hh * hd;
         std::fill(out, out + hd, 0.0f);
         for (std::size_t j = 0; j < n; ++j) {
           const float p = scores[j];
-          const float* vr = &vh[(hh * T + j) * hd];
+          const float* vr = &vc[(hh * cap + j) * hd];
           for (std::size_t d = 0; d < hd; ++d) out[d] += p * vr[d];
         }
       }
@@ -151,6 +176,7 @@ Tensor Model::forward(std::span<const std::int32_t> ids, const Trace& trace) con
   Tensor logits({T, g.vocab});
   kernels::matmul_nt(h.data(), tok_emb_.data(), logits.data(), T, g.vocab, D);
   emit("logits", logits);
+  cache.len_ = start + T;  // commit only after everything succeeded
   return logits;
 }
 

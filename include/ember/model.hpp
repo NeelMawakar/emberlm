@@ -1,8 +1,8 @@
 #pragma once
 // A Llama-style decoder (RMSNorm, rotary embeddings, SwiGLU, no biases) whose weights are
 // memory-mapped from a file written by reference/build.py. The model is specified in
-// docs/FORMAT.md; `forward` recomputes everything for the whole sequence (the KV cache
-// arrives with generation).
+// docs/FORMAT.md. `forward(ids)` runs a whole sequence from scratch; `forward(ids, cache)`
+// continues a sequence whose keys and values are already in a KVCache.
 
 #include <cstdint>
 #include <functional>
@@ -26,6 +26,25 @@ struct Config {
 // ("embed", "layer3.attn_resid", "layer3.out", "final_norm", "logits") and a [seq, width] tensor.
 using Trace = std::function<void(std::string_view name, const Tensor& value)>;
 
+// The keys and values of every layer for the positions processed so far, so a new token
+// attends to earlier ones without recomputing them. Layout per layer: [head][position][head_dim].
+// A cache is tied to the config it was made for and is not thread safe.
+class KVCache {
+ public:
+  explicit KVCache(const Config& cfg, std::size_t capacity = 0);  // 0 means cfg.max_seq
+  std::size_t length() const { return len_; }
+  std::size_t capacity() const { return cap_; }
+  void clear() { len_ = 0; }
+  // Forget everything after the first n positions (n <= length()); used to undo rejected guesses.
+  void truncate(std::size_t n);
+
+ private:
+  friend class Model;
+  Config cfg_;
+  std::size_t cap_ = 0, len_ = 0;
+  std::vector<float> k_, v_;  // [layer][head][cap][head_dim]
+};
+
 class Model {
  public:
   // Throws FormatError if the metadata is inconsistent or a weight is missing or has the wrong shape.
@@ -37,6 +56,13 @@ class Model {
   // Logits for every position, [ids.size(), vocab]. Throws std::invalid_argument if the sequence is
   // empty or longer than max_seq, or a token id is outside the vocabulary.
   Tensor forward(std::span<const std::int32_t> ids, const Trace& trace = nullptr) const;
+
+  // Processes `ids` as the next positions after cache.length() tokens, appends their keys and
+  // values to the cache and returns logits for just these positions, [ids.size(), vocab].
+  // Throws std::invalid_argument for a bad token, an empty `ids`, a cache made for another model,
+  // or length + ids.size() > cache.capacity(); in that case the cache is left unchanged.
+  // The trace callback sees only the new rows.
+  Tensor forward(std::span<const std::int32_t> ids, KVCache& cache, const Trace& trace = nullptr) const;
 
  private:
   struct Layer {
