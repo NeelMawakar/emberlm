@@ -44,3 +44,23 @@ use a tiny random model generated in the test itself.
 ## Greedy reference generation stays inside the context window
 `greedy_ids` is prompt plus 48 tokens, well under max_seq 128, so the reference never slides its window; a
 KV-cache implementation must match it exactly.
+
+## Kernels: raw pointers, row-major `[out, in]` weights, two implementations behind a runtime switch
+Kernels take `float*` and sizes rather than `Tensor`, so the hot loops have no shape checks or reference counts and
+can be called on memory-mapped weights directly. `matmul_nt` computes `x @ W^T` because the weight file stores
+`[out, in]`: each output is a dot product of two contiguous rows, which vectorizes without a transpose. The AVX2
+version processes four weight rows per pass so each load of `x` is used four times.
+
+AVX2 code lives in one file whose functions carry `__attribute__((target("avx2,fma")))` instead of compiling the file with
+`-mavx2`. With the flag, the compiler may emit AVX2 instructions in shared inline functions (for example `std::max`) that the
+linker could then pick for scalar callers, crashing on CPUs without AVX2. The attribute keeps AVX2 confined to the
+functions that are only called after `__builtin_cpu_supports`.
+
+`exp` for AVX2 is written by hand (Cephes `expf` polynomial; range reduce by ln 2, degree 5, scale by building 2^n in the
+exponent bits) so softmax and SiLU stay vectorized without a math library. Trade-off: it is accurate to about 1e-7
+relative error, not correctly rounded, and the scalar version uses `std::exp`, so the two agree to tolerance, not bit for
+bit. Later stages (speculative decoding, cached vs uncached) compare outputs from the *same* implementation, so this
+difference never matters there.
+
+Softmax semantics: `-infinity` entries get probability exactly 0 (causal masking relies on it); a row that is entirely
+`-infinity` returns NaN in both versions so a masking bug is loud instead of silently uniform.
