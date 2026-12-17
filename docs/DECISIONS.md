@@ -81,3 +81,26 @@ That is slower than a batched, tiled attention and does redundant work for gener
 be checked against PyTorch, and the KV cache and benchmarks items replace the parts that matter. The model is tested
 against its own independent double-precision implementation and the PyTorch reference, so a later optimization has
 two oracles.
+
+## Generation: one forward implementation, cache optional
+`forward(ids)` is `forward(ids, fresh_cache)`: there is a single attention code path that reads keys and values from a
+`KVCache`. The alternative (keeping the old uncached function as a second implementation to compare against) would have
+tested two copies of the same idea against each other; instead the independent oracles are the double-precision
+re-implementation in `tests/test_model.cpp` and the PyTorch activations, and the cache tests check that every way of splitting a
+sequence agrees with the one-shot call. Trade-off: a single prefill allocates a cache the size of the sequence, and a cache
+allocates `max_seq` positions for every layer up front (zeroed), which is simple and cannot fail mid-generation but wastes
+memory for short generations. Paged caches are on the Later list. Float results differ from the one-shot call only by
+accumulation order (tolerance 1e-4 relative in tests), so cached and uncached greedy output is compared exactly on token ids, not on logits bits.
+
+## Generation: tokenizer encode with a heap
+Applying "lowest rank pair, leftmost first" by rescanning the piece after each merge is quadratic in the piece length, and a
+piece can be as long as the input (a megabyte of letters is one piece). The encoder keeps candidate pairs in a min-heap keyed by
+(rank, position) in a linked list, and skips entries that no longer match when popped. It is checked against the plain rescan
+on random merge tables. Merges never cross pieces, as in `reference/bpe.py`; this is a simplified GPT-2 style split, not
+GPT-2's exact regex, so GPT-2 vocabularies need their own pre-tokenizer when they are added.
+
+## Generation: own sampler randomness
+`std::uniform_real_distribution` and friends are implementation-defined, so the same seed gives different text with libstdc++
+and libc++. Sampling uses SplitMix64 and builds a double from 53 random bits. Top-p keeps the smallest prefix of tokens (sorted by
+probability, lowest id first on ties) whose total reaches p, including the token that crosses it, then renormalizes.
+Temperature 0 is greedy and ignores top-p and the seed.

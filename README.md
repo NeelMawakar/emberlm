@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels and the forward pass done; the engine computes logits that match PyTorch but cannot generate text yet. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization is next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -53,8 +53,7 @@ No speed figures yet: the benchmark roadmap item will measure them.
 
 `ember::Model::load(path)` memory-maps a weights file (`include/ember/container.hpp` reads the format, checking every
 length and offset against the file size) and `forward(ids)` returns the logits for every position. Passing a trace
-callback receives each layer's output under the names used in the reference files. `forward` recomputes the whole
-sequence each call; the KV cache comes with generation.
+callback receives each layer's output under the names used in the reference files. `forward(ids)` runs a whole sequence from scratch; `forward(ids, cache)` continues from a `KVCache` (below).
 
 `tests/test_model.cpp` checks it two ways. Always: against a plain double-precision implementation written from the
 formulas in the test itself, on a random model, layer by layer, plus causality and bad-input tests. When the reference
@@ -69,6 +68,28 @@ EMBER_REQUIRE_REFERENCE=1 ./build/ember_tests       # fail instead of skipping
 
 CI builds barely-trained reference models (`--steps-scale 0.05`) and requires the match, since agreement does not
 depend on model quality.
+
+## Generation
+
+- **Tokenizer** (`ember/tokenizer.hpp`): byte-pair encoding after Sennrich et al. (2016), reading the `tokenizer.bin` that
+  `reference/bpe.py` writes. Encoding must give exactly the ids the Python code gives; tests compare against a small committed
+  tokenizer with expected ids made by `python3 -m reference.make_tok_golden` (`tests/data/`), against a plain
+  rescan-after-every-merge encoder on random merge tables, and, when the reference models exist, the PyTorch-side test vectors.
+- **KV cache** (`KVCache`): keys and values of every layer are kept per position, so decoding a token costs one position
+  instead of re-running the whole sequence. `forward(ids, cache)` can be called with any split of a sequence (all at once, one
+  token at a time, chunks) and `cache.truncate(n)` rewinds; the tests check several splits (whole, 1+15, 15+1, 5+5+6, token by token) against the one-shot call.
+- **Sampling** (`ember/sampler.hpp`): greedy (temperature 0), temperature, and top-p (Holtzman et al. 2020). The random
+  generator is SplitMix64 written in the repository so a seed gives the same text on every platform.
+- **`generate`** (`ember/generate.hpp`) and a command line tool:
+
+```
+cmake --build build --target ember_gen
+./build/ember_gen build/reference/small.emb build/reference/tokenizer.bin "ROMEO:" --n 200 --temp 0.8 --top-p 0.9 --seed 1
+```
+
+Tests check that greedy generation with the cache equals recomputing the whole sequence at every step, that the same holds
+for sampled generation with a fixed seed, and (reference models present) that greedy generation reproduces PyTorch's
+continuation. No speed figures yet: the benchmark roadmap item will measure cached against uncached decoding.
 
 ## Reference models
 

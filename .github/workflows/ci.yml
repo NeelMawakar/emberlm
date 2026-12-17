@@ -51,3 +51,8 @@ jobs:
           cmake --build build-asan -j 4
       - name: Test against the reference
         run: EMBER_REQUIRE_REFERENCE=1 EMBER_REFERENCE_DIR=build/reference ctest --test-dir build-asan --output-on-failure
+      - name: Generate text with the command line tool
+        run: |
+          cmake --build build-asan --target ember_gen -j 4
+          ./build-asan/ember_gen build/reference/tiny.emb build/reference/tokenizer.bin "ROMEO:" --n 40 --temp 0.8 --top-p 0.9 --seed 1 | tee gen.txt
+          test "$(wc -c < gen.txt)" -gt 20
