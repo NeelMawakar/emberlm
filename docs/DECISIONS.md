@@ -20,3 +20,27 @@ the repository free of vendored third-party code.
 ## Sanitizers as a CMake option
 `-DEMBER_SANITIZE=address` turns on AddressSanitizer plus UBSan (with `-fno-sanitize-recover`, so any
 undefined behaviour fails the test); `thread` turns on ThreadSanitizer. CI runs release, address and thread.
+
+## Reference models: Llama-style architecture, own container format
+RMSNorm, rotary embeddings, SwiGLU and no biases are what most current open models use, and each maps to a
+small kernel (the roadmap's matrix multiply, softmax, normalization and activation). GPT-2 (learned positions,
+LayerNorm, GELU, biases) is a Later item and will need a few extra kernels.
+
+The weights use a small custom container (docs/FORMAT.md) instead of safetensors or NumPy `.npz`: parsing
+JSON or zip in C++ without libraries is more code than the whole container loader, and one format serves
+weights, per-layer references and tokenizer test vectors. Cost: no existing tools open these files.
+
+The tokenizer is trained from scratch (Sennrich et al. 2016 BPE on bytes). The piece-splitting rule is a
+hand-written ASCII rule instead of GPT-2's regular expression, so the C++ version needs no regex library.
+Training is slow in pure Python (a few seconds) but only runs once.
+
+Correctness of the export is checked two ways: a NumPy forward pass written from the file alone must match the
+PyTorch activations (tests_py), and later the C++ engine must match the same activations. If both agree, the
+file format, not just the code, is right.
+
+Weights are not committed (11 MB for small). C++ tests that need them will run after `reference.build`, or
+use a tiny random model generated in the test itself.
+
+## Greedy reference generation stays inside the context window
+`greedy_ids` is prompt plus 48 tokens, well under max_seq 128, so the reference never slides its window; a
+KV-cache implementation must match it exactly.
