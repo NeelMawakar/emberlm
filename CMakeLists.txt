@@ -1,0 +1,49 @@
+cmake_minimum_required(VERSION 3.20)
+project(emberlm VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# EMBER_SANITIZE: "", "address" (with undefined behavior checks) or "thread".
+set(EMBER_SANITIZE "" CACHE STRING "Sanitizer: address (with undefined) or thread")
+option(EMBER_BUILD_TESTS "Build the tests" ON)
+
+add_library(ember_warnings INTERFACE)
+target_compile_options(ember_warnings INTERFACE -Wall -Wextra -Wpedantic -Wconversion -Werror)
+
+if(EMBER_SANITIZE STREQUAL "address")
+  set(_san -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+elseif(EMBER_SANITIZE STREQUAL "thread")
+  set(_san -fsanitize=thread -fno-omit-frame-pointer)
+elseif(NOT EMBER_SANITIZE STREQUAL "")
+  message(FATAL_ERROR "EMBER_SANITIZE must be empty, address or thread")
+endif()
+
+add_library(ember src/version.cpp src/tensor.cpp)
+target_include_directories(ember PUBLIC include)
+target_link_libraries(ember PRIVATE ember_warnings)
+
+if(DEFINED _san)
+  target_compile_options(ember_warnings INTERFACE ${_san})
+  target_link_options(ember_warnings INTERFACE ${_san})
+  target_compile_options(ember PUBLIC ${_san})
+  target_link_options(ember PUBLIC ${_san})
+endif()
+
+if(EMBER_BUILD_TESTS)
+  include(FetchContent)
+  FetchContent_Declare(Catch2
+    GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+    GIT_TAG v3.5.2)
+  FetchContent_MakeAvailable(Catch2)
+  enable_testing()
+  add_executable(ember_tests tests/test_version.cpp tests/test_tensor.cpp)
+  target_link_libraries(ember_tests PRIVATE ember ember_warnings Catch2::Catch2WithMain)
+  add_test(NAME ember_tests COMMAND ember_tests)
+endif()

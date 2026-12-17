@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** designed, not built yet. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation done (build, tests, CI, tensor type); no model code yet. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -25,3 +25,16 @@ weights file -> memory map -> tensor kernels (scalar, AVX2) -> transformer -> KV
 Small models trained by a script in this repository make every test and benchmark reproducible without a large download. Openly licensed GPT-2 weights are supported too.
 
 Stack: C++20, CMake, Catch2, AVX2. Python and PyTorch are used only for training the test models and checking results.
+
+## Build and test
+
+Needs CMake 3.20+, a C++20 compiler, and network access the first time (CMake downloads Catch2).
+
+```
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+Sanitizer builds: add `-DEMBER_SANITIZE=address` (AddressSanitizer + UBSan) or `-DEMBER_SANITIZE=thread`.
+CI runs all three. Design notes are in [docs/DECISIONS.md](docs/DECISIONS.md).
