@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation done (build, tests, CI, tensor type); no model code yet. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation and reference models done; the C++ engine does not run a model yet. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -38,3 +38,38 @@ ctest --test-dir build --output-on-failure
 
 Sanitizer builds: add `-DEMBER_SANITIZE=address` (AddressSanitizer + UBSan) or `-DEMBER_SANITIZE=thread`.
 CI runs all three. Design notes are in [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Reference models
+
+`reference/` trains two small models in PyTorch and exports what the C++ engine is tested against:
+weights, a byte-pair tokenizer, and the output of every layer for a fixed prompt. Formats are in
+[docs/FORMAT.md](docs/FORMAT.md). The text is Tiny Shakespeare (1.1 MB, public domain Shakespeare),
+downloaded by the script from the char-rnn repository (MIT) and checked against a pinned SHA-256.
+
+```
+python3 -m venv .venv
+.venv/bin/pip install numpy pytest torch     # use --index-url https://download.pytorch.org/whl/cpu for a smaller install
+.venv/bin/python -m pytest -q tests_py       # about 1 second, no training
+.venv/bin/python -m reference.build --out build/reference
+```
+
+Output goes to `build/reference/` (git-ignored; weights are not committed).
+
+| model | layers | dim | heads | ffn | parameters | file |
+|---|---|---|---|---|---|---|
+| small | 6 | 192 | 6 | 512 | 2.8 M | 11 MB |
+| tiny | 2 | 64 | 2 | 192 | 0.14 M | 0.56 MB |
+
+Both use a 512-token vocabulary (256 bytes plus 256 merges, 1.93 bytes per token on this text).
+
+Measured by `python -m reference.build` on 2026-12-17, 4 vCPU Intel Xeon (cloud VM; `nproc` = 4), PyTorch 2.15 CPU threads = 4,
+seed fixed; held-out is the last 5% of the text, batch of 64 windows of 128 tokens:
+
+| model | training time | last-batch train loss | held-out loss | held-out perplexity (per token) |
+|---|---|---|---|---|
+| small (1500 steps) | 398 s | 1.93 | 3.04 | 20.9 |
+| tiny (1200 steps) | 33 s | 2.62 | 3.11 | 22.4 |
+
+These are not good language models. The small model overfits the 1 MB corpus (train 1.93 vs held-out 3.04), so it
+is barely better than the tiny one on unseen text. That is acceptable here: the models exist to test an inference
+engine, and both produce text-like output. Training is not bit-for-bit reproducible across machines.

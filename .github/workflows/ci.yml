@@ -23,3 +23,13 @@ jobs:
         run: cmake --build build -j 4
       - name: Test
         run: ctest --test-dir build --output-on-failure
+  reference:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Python packages
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install numpy pytest torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+      - name: Test
+        run: .venv/bin/python -m pytest -q tests_py
