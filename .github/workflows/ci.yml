@@ -1,0 +1,25 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [release, address, thread]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: |
+          san=""
+          [ "${{ matrix.mode }}" != release ] && san="-DEMBER_SANITIZE=${{ matrix.mode }}"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo $san
+      - name: Build
+        run: cmake --build build -j 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
