@@ -65,3 +65,19 @@ difference never matters there.
 
 Softmax semantics: `-infinity` entries get probability exactly 0 (causal masking relies on it); a row that is entirely
 `-infinity` returns NaN in both versions so a masking bug is loud instead of silently uniform.
+
+## Container reader: mmap, parse the header only, validate everything against the file size
+`Container` maps the file read-only and keeps tensors as pointers into the mapping, so loading a model costs a header parse
+and no copy. Every length, count and offset is checked before use and overflow is checked when multiplying dimensions, because
+a weights file is untrusted input. Tests cut a valid file at every length and flip random bytes (the test is meant to run under
+AddressSanitizer). `Tensor::view` needs a non-const pointer, so the reader `const_cast`s; the mapping is read-only, so a
+stray write would fault instead of corrupting a file. Trade-off: no endianness handling (little-endian only) and the mapping is
+`MAP_PRIVATE`, so truncating the file while it is mapped can still kill the process with SIGBUS.
+
+## Forward pass: recompute everything, attention per query row
+`forward` has no KV cache yet. Attention builds head-major copies of K and V, then for each (head, query) runs one
+`matmul_nt` over the causal prefix and a softmax over exactly `t + 1` entries, so no mask value is ever needed.
+That is slower than a batched, tiled attention and does redundant work for generation; it is the simplest thing that can
+be checked against PyTorch, and the KV cache and benchmarks items replace the parts that matter. The model is tested
+against its own independent double-precision implementation and the PyTorch reference, so a later optimization has
+two oracles.

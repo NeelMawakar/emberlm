@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models and tensor kernels done; the C++ engine does not run a model yet. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels and the forward pass done; the engine computes logits that match PyTorch but cannot generate text yet. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -48,6 +48,27 @@ time with `__builtin_cpu_supports`, so one binary runs on any x86-64 and on othe
 `tests/test_kernels.cpp` checks both versions against a double-precision reference and against each other. AVX2 `exp` is
 a Cephes-style polynomial, with relative error under about 2e-6 in the tests (see docs/DECISIONS.md).
 No speed figures yet: the benchmark roadmap item will measure them.
+
+## Forward pass
+
+`ember::Model::load(path)` memory-maps a weights file (`include/ember/container.hpp` reads the format, checking every
+length and offset against the file size) and `forward(ids)` returns the logits for every position. Passing a trace
+callback receives each layer's output under the names used in the reference files. `forward` recomputes the whole
+sequence each call; the KV cache comes with generation.
+
+`tests/test_model.cpp` checks it two ways. Always: against a plain double-precision implementation written from the
+formulas in the test itself, on a random model, layer by layer, plus causality and bad-input tests. When the reference
+models exist (`python -m reference.build`, see below): against every PyTorch activation of the fixed prompt, with the same
+tolerance as the NumPy check (rtol 2e-4, atol 2e-5), and each greedy token of the reference continuation must be the argmax
+of our logits. Both reference models pass, also under AddressSanitizer and ThreadSanitizer. Run from the repository root:
+
+```
+cmake --build build && ./build/ember_tests          # reference tests are skipped with a warning if build/reference is missing
+EMBER_REQUIRE_REFERENCE=1 ./build/ember_tests       # fail instead of skipping
+```
+
+CI builds barely-trained reference models (`--steps-scale 0.05`) and requires the match, since agreement does not
+depend on model quality.
 
 ## Reference models
 

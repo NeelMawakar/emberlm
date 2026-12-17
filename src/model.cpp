@@ -1,0 +1,155 @@
+#include "ember/model.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <utility>
+
+#include "ember/kernels.hpp"
+
+namespace ember {
+namespace {
+
+std::size_t meta_size(const Container& c, const char* key) {
+  const auto v = c.meta_int(key);
+  if (v <= 0 || v > (1 << 24)) throw FormatError(std::string("metadata '") + key + "' out of range");
+  return static_cast<std::size_t>(v);
+}
+
+Tensor weight(const Container& c, const std::string& name, std::initializer_list<std::size_t> shape) {
+  Tensor t = c.f32(name);
+  if (!std::equal(t.shape().begin(), t.shape().end(), shape.begin(), shape.end()))
+    throw FormatError("tensor '" + name + "' has the wrong shape");
+  return t;
+}
+
+}  // namespace
+
+Model Model::load(const std::string& path) { return from_container(Container::open(path)); }
+
+Model Model::from_container(Container c) {
+  Model m;
+  m.file_ = std::move(c);
+  const Container& f = m.file_;
+  Config& g = m.cfg_;
+  g.vocab = meta_size(f, "vocab");
+  g.dim = meta_size(f, "dim");
+  g.n_layers = meta_size(f, "n_layers");
+  g.n_heads = meta_size(f, "n_heads");
+  g.ffn = meta_size(f, "ffn");
+  g.max_seq = meta_size(f, "max_seq");
+  g.rope_theta = static_cast<float>(f.meta_f64("rope_theta"));
+  g.norm_eps = static_cast<float>(f.meta_f64("norm_eps"));
+  if (g.dim % g.n_heads != 0 || (g.dim / g.n_heads) % 2 != 0)
+    throw FormatError("dim must divide into heads with an even head size");
+  if (!(g.rope_theta > 1.0f) || !(g.norm_eps >= 0.0f)) throw FormatError("bad rope_theta or norm_eps");
+
+  m.tok_emb_ = weight(f, "tok_emb", {g.vocab, g.dim});
+  m.final_norm_ = weight(f, "final_norm", {g.dim});
+  for (std::size_t i = 0; i < g.n_layers; ++i) {
+    const std::string p = "layers." + std::to_string(i) + ".";
+    m.layers_.push_back({weight(f, p + "attn_norm", {g.dim}), weight(f, p + "ffn_norm", {g.dim}),
+                         weight(f, p + "wq", {g.dim, g.dim}), weight(f, p + "wk", {g.dim, g.dim}),
+                         weight(f, p + "wv", {g.dim, g.dim}), weight(f, p + "wo", {g.dim, g.dim}),
+                         weight(f, p + "w_gate", {g.ffn, g.dim}), weight(f, p + "w_up", {g.ffn, g.dim}),
+                         weight(f, p + "w_down", {g.dim, g.ffn})});
+  }
+
+  // angle(pos, i) = pos * theta^(-2i / head_dim), computed in double and rounded once
+  const std::size_t half = g.head_dim() / 2;
+  m.rope_cos_.resize(g.max_seq * half);
+  m.rope_sin_.resize(g.max_seq * half);
+  for (std::size_t pos = 0; pos < g.max_seq; ++pos)
+    for (std::size_t i = 0; i < half; ++i) {
+      const double inv = std::pow(static_cast<double>(g.rope_theta), -2.0 * static_cast<double>(i) / static_cast<double>(g.head_dim()));
+      const double a = static_cast<double>(pos) * inv;
+      m.rope_cos_[pos * half + i] = static_cast<float>(std::cos(a));
+      m.rope_sin_[pos * half + i] = static_cast<float>(std::sin(a));
+    }
+  return m;
+}
+
+Tensor Model::forward(std::span<const std::int32_t> ids, const Trace& trace) const {
+  const Config& g = cfg_;
+  const std::size_t T = ids.size(), D = g.dim, H = g.n_heads, hd = g.head_dim(), half = hd / 2;
+  if (T == 0 || T > g.max_seq) throw std::invalid_argument("sequence length must be in 1..max_seq");
+  for (auto id : ids)
+    if (id < 0 || static_cast<std::size_t>(id) >= g.vocab) throw std::invalid_argument("token id out of range");
+
+  Tensor x({T, D}), h({T, D}), q({T, D}), k({T, D}), v({T, D}), att({T, D}), proj({T, D});
+  Tensor gate({T, g.ffn}), up({T, g.ffn}), down({T, D});
+  std::vector<float> kh(H * T * hd), vh(H * T * hd), scores(T);  // keys and values, head-major
+  const auto emit = [&](std::string_view name, const Tensor& t) { if (trace) trace(name, t); };
+
+  for (std::size_t t = 0; t < T; ++t)
+    std::memcpy(x.data() + t * D, tok_emb_.data() + static_cast<std::size_t>(ids[t]) * D, D * sizeof(float));
+  emit("embed", x);
+
+  const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+  const auto rope = [&](float* a) {  // rotate interleaved pairs (a[2i], a[2i+1]) of every head, in place
+    for (std::size_t t = 0; t < T; ++t)
+      for (std::size_t hh = 0; hh < H; ++hh) {
+        float* p = a + t * D + hh * hd;
+        for (std::size_t i = 0; i < half; ++i) {
+          const float c = rope_cos_[t * half + i], s = rope_sin_[t * half + i];
+          const float x1 = p[2 * i], x2 = p[2 * i + 1];
+          p[2 * i] = x1 * c - x2 * s;
+          p[2 * i + 1] = x1 * s + x2 * c;
+        }
+      }
+  };
+
+  for (std::size_t li = 0; li < layers_.size(); ++li) {
+    const Layer& L = layers_[li];
+    const std::string tag = "layer" + std::to_string(li);
+
+    kernels::rmsnorm_rows(x.data(), L.attn_norm.data(), h.data(), T, D, g.norm_eps);
+    kernels::matmul_nt(h.data(), L.wq.data(), q.data(), T, D, D);
+    kernels::matmul_nt(h.data(), L.wk.data(), k.data(), T, D, D);
+    kernels::matmul_nt(h.data(), L.wv.data(), v.data(), T, D, D);
+    rope(q.data());
+    rope(k.data());
+    for (std::size_t hh = 0; hh < H; ++hh)
+      for (std::size_t t = 0; t < T; ++t) {
+        std::memcpy(&kh[(hh * T + t) * hd], k.data() + t * D + hh * hd, hd * sizeof(float));
+        std::memcpy(&vh[(hh * T + t) * hd], v.data() + t * D + hh * hd, hd * sizeof(float));
+      }
+
+    // causal attention: query t sees keys 0..t, so the softmax row has t + 1 entries
+    for (std::size_t hh = 0; hh < H; ++hh)
+      for (std::size_t t = 0; t < T; ++t) {
+        const std::size_t n = t + 1;
+        kernels::matmul_nt(q.data() + t * D + hh * hd, &kh[hh * T * hd], scores.data(), 1, n, hd);
+        for (std::size_t j = 0; j < n; ++j) scores[j] *= scale;
+        kernels::softmax_rows(scores.data(), 1, n);
+        float* out = att.data() + t * D + hh * hd;
+        std::fill(out, out + hd, 0.0f);
+        for (std::size_t j = 0; j < n; ++j) {
+          const float p = scores[j];
+          const float* vr = &vh[(hh * T + j) * hd];
+          for (std::size_t d = 0; d < hd; ++d) out[d] += p * vr[d];
+        }
+      }
+    kernels::matmul_nt(att.data(), L.wo.data(), proj.data(), T, D, D);
+    for (std::size_t i = 0; i < T * D; ++i) x.data()[i] += proj.data()[i];
+    emit(tag + ".attn_resid", x);
+
+    kernels::rmsnorm_rows(x.data(), L.ffn_norm.data(), h.data(), T, D, g.norm_eps);
+    kernels::matmul_nt(h.data(), L.w_gate.data(), gate.data(), T, g.ffn, D);
+    kernels::matmul_nt(h.data(), L.w_up.data(), up.data(), T, g.ffn, D);
+    kernels::swiglu(gate.data(), up.data(), gate.data(), T * g.ffn);
+    kernels::matmul_nt(gate.data(), L.w_down.data(), down.data(), T, D, g.ffn);
+    for (std::size_t i = 0; i < T * D; ++i) x.data()[i] += down.data()[i];
+    emit(tag + ".out", x);
+  }
+
+  kernels::rmsnorm_rows(x.data(), final_norm_.data(), h.data(), T, D, g.norm_eps);
+  emit("final_norm", h);
+  Tensor logits({T, g.vocab});
+  kernels::matmul_nt(h.data(), tok_emb_.data(), logits.data(), T, g.vocab, D);
+  emit("logits", logits);
+  return logits;
+}
+
+}  // namespace ember
