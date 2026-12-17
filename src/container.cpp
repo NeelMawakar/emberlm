@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -172,6 +173,7 @@ Tensor Container::f32(const std::string& name) const {
 std::span<const std::int32_t> Container::i32(const std::string& name) const {
   const TensorInfo& t = info(name);
   if (t.dtype != DType::I32) throw FormatError("tensor '" + name + "' is not i32");
+  if (reinterpret_cast<std::uintptr_t>(t.data) % alignof(std::int32_t) != 0) throw FormatError("tensor '" + name + "' is misaligned");
   return {reinterpret_cast<const std::int32_t*>(t.data), t.count};
 }
 

@@ -60,7 +60,7 @@ sequence each call; the KV cache comes with generation.
 formulas in the test itself, on a random model, layer by layer, plus causality and bad-input tests. When the reference
 models exist (`python -m reference.build`, see below): against every PyTorch activation of the fixed prompt, with the same
 tolerance as the NumPy check (rtol 2e-4, atol 2e-5), and each greedy token of the reference continuation must be the argmax
-of our logits. Both reference models pass, also under AddressSanitizer and ThreadSanitizer. Run from the repository root:
+of our logits. Both reference models pass locally in release, AddressSanitizer and ThreadSanitizer builds; CI runs the reference match under AddressSanitizer. Run from the repository root:
 
 ```
 cmake --build build && ./build/ember_tests          # reference tests are skipped with a warning if build/reference is missing

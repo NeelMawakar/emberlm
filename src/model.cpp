@@ -43,6 +43,8 @@ Model Model::from_container(Container c) {
   g.norm_eps = static_cast<float>(f.meta_f64("norm_eps"));
   if (g.dim % g.n_heads != 0 || (g.dim / g.n_heads) % 2 != 0)
     throw FormatError("dim must divide into heads with an even head size");
+  if (g.max_seq > (1u << 20) || g.max_seq * (g.dim / g.n_heads) > (std::size_t{1} << 26))
+    throw FormatError("max_seq too large for the rotary tables");
   if (!(g.rope_theta > 1.0f) || !(g.norm_eps >= 0.0f)) throw FormatError("bad rope_theta or norm_eps");
 
   m.tok_emb_ = weight(f, "tok_emb", {g.vocab, g.dim});

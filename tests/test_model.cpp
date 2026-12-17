@@ -238,11 +238,13 @@ TEST_CASE("loading rejects inconsistent or incomplete model files") {
   { auto b = make_file(d, w); b.tensors.erase(b.tensors.begin()); REQUIRE_THROWS_AS(write_and_load(b, "x1"), FormatError); }
   { auto w2 = w; w2.w["layers.1.wq"].resize(d.dim * d.dim - 1);
     auto b = make_file(d, w2);
-    for (auto& t : b.tensors) if (t.name == "layers.1.wq") t.dims = {d.dim * d.dim - 1};  // a flat tensor of the wrong size
+    for (auto& t : b.tensors) if (t.name == "layers.1.wq") t.dims.assign(1, d.dim * d.dim - 1);  // a flat tensor of the wrong size
     REQUIRE_THROWS_AS(write_and_load(b, "x2"), FormatError); }
   { auto b = make_file(d, w); b.meta[1].second = std::int64_t(7); /* dim 7 not divisible by heads */
     REQUIRE_THROWS_AS(write_and_load(b, "x3"), FormatError); }
   { auto b = make_file(d, w); b.meta[3].second = std::int64_t(0); REQUIRE_THROWS_AS(write_and_load(b, "x4"), FormatError); }
+  { auto b = make_file(d, w); b.meta[5].second = std::int64_t(1 << 24); REQUIRE_THROWS_AS(write_and_load(b, "x7"), FormatError); }  // huge max_seq
+  { auto b = make_file(d, w); b.meta[6].second = 0.5; REQUIRE_THROWS_AS(write_and_load(b, "x8"), FormatError); }  // rope_theta
   { auto b = make_file(d, w); b.meta.pop_back(); REQUIRE_THROWS_AS(write_and_load(b, "x5"), FormatError); }
   { auto b = make_file(d, w); b.meta[1].second = std::int64_t(10); /* dim 10, heads 2 -> shapes disagree */
     REQUIRE_THROWS_AS(write_and_load(b, "x6"), FormatError); }
@@ -265,7 +267,9 @@ TEST_CASE("forward pass matches the PyTorch activations and greedy continuation"
     Container ref = Container::open(rf);
     auto prompt = ref.i32("prompt_ids");
     double worst = 0;
+    std::size_t emitted = 0;
     ember::Tensor logits = m.forward(prompt, [&](std::string_view act, const ember::Tensor& t) {
+      ++emitted;
       ember::Tensor want = ref.f32("act." + std::string(act));
       REQUIRE(t.size() == want.size());
       for (std::size_t i = 0; i < t.size(); ++i) {
@@ -276,6 +280,9 @@ TEST_CASE("forward pass matches the PyTorch activations and greedy continuation"
         worst = std::max(worst, err / tol);
       }
     });
+    std::size_t ref_acts = 0;
+    for (auto& n : ref.tensor_names()) ref_acts += n.rfind("act.", 0) == 0;
+    REQUIRE(emitted == ref_acts);  // every reference activation was compared
     INFO("worst error as a fraction of tolerance: " << worst);
     // greedy: every step of the reference continuation is the argmax of our logits
     auto greedy = ref.i32("greedy_ids");

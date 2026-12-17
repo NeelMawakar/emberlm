@@ -56,16 +56,11 @@ TEST_CASE("a valid container round-trips metadata and tensors") {
 
 TEST_CASE("every strict prefix of a file is rejected cleanly") {
   auto bytes = sample().build();
-  // data of the last non-empty tensor ends here; anything shorter must fail
-  const std::size_t needed = bytes.size() - 64;  // 'empty' sits after 'v'; trailing padding is optional
+  // the last tensor is empty and its offset equals the file size, so every shorter prefix is invalid
   for (std::size_t n = 0; n < bytes.size(); ++n) {
     std::vector<std::byte> cut(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(n));
     INFO("prefix length " << n);
-    if (n < needed) {
-      REQUIRE_THROWS_AS(parse(cut), FormatError);
-    } else {
-      try { parse(cut); } catch (const FormatError&) {}  // either outcome is fine, but nothing else may happen
-    }
+    REQUIRE_THROWS_AS(parse(cut), FormatError);
   }
 }
 
