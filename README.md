@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation and reference models done; the C++ engine does not run a model yet. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models and tensor kernels done; the C++ engine does not run a model yet. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -38,6 +38,16 @@ ctest --test-dir build --output-on-failure
 
 Sanitizer builds: add `-DEMBER_SANITIZE=address` (AddressSanitizer + UBSan) or `-DEMBER_SANITIZE=thread`.
 CI runs all three. Design notes are in [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Kernels
+
+`include/ember/kernels.hpp` has the five operations a Llama-style model needs: `matmul_nt` (x times a weight
+matrix stored `[out, in]`), `softmax_rows`, `rmsnorm_rows`, `silu` and `swiglu`. Each has a scalar version
+(`ember::kernels::scalar`) and an AVX2+FMA version (`ember::kernels::avx2`); the plain names pick one at run
+time with `__builtin_cpu_supports`, so one binary runs on any x86-64 and on other CPUs falls back to scalar.
+`tests/test_kernels.cpp` checks both versions against a double-precision reference and against each other. AVX2 `exp` is
+a Cephes-style polynomial, with relative error under about 2e-6 in the tests (see docs/DECISIONS.md).
+No speed figures yet: the benchmark roadmap item will measure them.
 
 ## Reference models
 
