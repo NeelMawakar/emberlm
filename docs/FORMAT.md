@@ -14,8 +14,12 @@ u32       number of tensors
 padding   to a 64-byte boundary, then each tensor's data, each starting on a 64-byte boundary
 ```
 
-A loader must reject: a wrong magic, a header that runs past the end of the file, an unknown dtype,
-an offset that is not a multiple of 64 or whose data runs past the end of the file.
+Strings are UTF-8 and names are unique. i64 is signed. Rank is at least 1; an empty tensor has dims `[0]`.
+The file ends padded to a multiple of 64 bytes.
+
+A loader must reject: a wrong magic, a header that runs past the end of the file, an unknown metadata type
+or dtype, a duplicate tensor name, an offset that is not a multiple of 64, lies inside the header, or whose
+data runs past the end of the file. Element counts and byte sizes must be computed with overflow checks.
 
 Weight files (`small.emb`, `tiny.emb`) have metadata `vocab dim n_layers n_heads ffn max_seq rope_theta
 norm_eps` and these f32 tensors (shapes are `[out, in]`):
@@ -39,7 +43,9 @@ and tokenizer cases `tok.{n}.text` (u8) with `tok.{n}.ids` (i32), `n` below meta
 Decoder with RMSNorm (`x / sqrt(mean(x^2) + eps) * weight`), rotary embeddings on interleaved pairs
 `(x[2i], x[2i+1])` with angle `pos * theta^(-2i/head_dim)`, causal attention scaled by `1/sqrt(head_dim)`,
 SwiGLU (`silu(x Wg^T) * (x Wu^T)` then `Wd^T`), pre-norm residual blocks, and logits `final_norm(x) @ tok_emb^T`.
-`tests_py/test_reference.py` contains an independent NumPy forward pass of exactly this.
+`tests_py/test_reference.py` contains an independent NumPy forward pass of exactly this. The reference
+activations are float32 PyTorch output; the NumPy pass in float64 agrees to rtol 2e-4, atol 2e-5, and the
+C++ engine should be compared with a tolerance of that order.
 
 ## Tokenizer (`tokenizer.bin`)
 

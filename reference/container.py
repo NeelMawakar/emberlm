@@ -4,6 +4,7 @@ One simple binary layout holds model weights, tokenizer test vectors and the
 per-layer reference outputs, so the C++ side needs a single loader.
 All integers are little-endian. Tensor data starts on a 64-byte boundary.
 """
+import numbers
 import struct
 import numpy as np
 
@@ -31,7 +32,7 @@ def write(path, tensors, meta=None):
     for k, v in meta.items():
         kb = k.encode()
         head += struct.pack("<I", len(kb)) + kb
-        head += struct.pack("<Bq", 0, v) if isinstance(v, int) else struct.pack("<Bd", 1, v)
+        head += struct.pack("<Bq", 0, v) if isinstance(v, numbers.Integral) else struct.pack("<Bd", 1, v)
     head += struct.pack("<I", len(tensors))
     # The table's size depends only on names and ranks, so compute offsets first.
     table_size = sum(4 + len(k.encode()) + 4 + 4 + 8 * a.ndim + 8 for k, a in tensors.items())
@@ -72,9 +73,10 @@ def read(path):
     for _ in range(n_meta):
         s, n = name(); p += n
         t, = take("<B")
+        if t not in (0, 1): raise ValueError("bad metadata type")
         v, = take("<q" if t == 0 else "<d")
         meta[s] = v
-    out = {}
+    out, tensors_at = {}, []
     n_t, = take("<I")
     for _ in range(n_t):
         s, n = name(); p += n
@@ -83,7 +85,11 @@ def read(path):
         shape = take(f"<{nd}Q")
         off, = take("<Q")
         dt = DTYPES[code]
-        count = int(np.prod(shape, dtype=np.int64)) if nd else 1
+        count = 1
+        for d in shape: count *= d  # Python ints: no overflow
+        if s in out: raise ValueError(f"duplicate tensor {s}")
         if off % ALIGN or off + count * dt.itemsize > len(buf): raise ValueError(f"bad tensor {s}")
+        tensors_at.append(off)
         out[s] = np.frombuffer(buf, dt, count, off).reshape(shape)
+    if tensors_at and min(tensors_at) < p: raise ValueError("tensor data overlaps the header")
     return out, meta

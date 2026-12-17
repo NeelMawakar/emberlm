@@ -49,7 +49,7 @@ downloaded by the script from the char-rnn repository (MIT) and checked against 
 ```
 python3 -m venv .venv
 .venv/bin/pip install numpy pytest torch     # use --index-url https://download.pytorch.org/whl/cpu for a smaller install
-.venv/bin/python -m pytest -q tests_py       # 11 tests, about 1 second, no training
+.venv/bin/python -m pytest -q tests_py       # about 1 second, no training
 .venv/bin/python -m reference.build --out build/reference
 ```
 
@@ -57,15 +57,15 @@ Output goes to `build/reference/` (git-ignored; weights are not committed).
 
 | model | layers | dim | heads | ffn | parameters | file |
 |---|---|---|---|---|---|---|
-| small | 6 | 192 | 6 | 512 | 2.7 M | 11 MB |
+| small | 6 | 192 | 6 | 512 | 2.8 M | 11 MB |
 | tiny | 2 | 64 | 2 | 192 | 0.14 M | 0.56 MB |
 
 Both use a 512-token vocabulary (256 bytes plus 256 merges, 1.93 bytes per token on this text).
 
-Measured by `python -m reference.build` on 2026-12-17, 4 vCPU Intel Xeon (cloud VM), PyTorch 2.15 CPU threads = 4,
+Measured by `python -m reference.build` on 2026-12-17, 4 vCPU Intel Xeon (cloud VM; `nproc` = 4), PyTorch 2.15 CPU threads = 4,
 seed fixed; held-out is the last 5% of the text, batch of 64 windows of 128 tokens:
 
-| model | training time | final train loss | held-out loss | held-out perplexity (per token) |
+| model | training time | last-batch train loss | held-out loss | held-out perplexity (per token) |
 |---|---|---|---|---|
 | small (1500 steps) | 398 s | 1.93 | 3.04 | 20.9 |
 | tiny (1200 steps) | 33 s | 2.62 | 3.11 | 22.4 |

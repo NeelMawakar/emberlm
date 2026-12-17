@@ -16,6 +16,7 @@ def test_container_roundtrip_and_alignment(tmp_path):
     container.write(p, t, {"n": 7, "eps": 1e-5})
     got, meta = container.read(p)
     assert meta == {"n": 7, "eps": 1e-5}
+    assert type(meta["n"]) is int and type(meta["eps"]) is float
     for k in t:
         assert got[k].dtype == t[k].dtype and got[k].shape == t[k].shape and (got[k] == t[k]).all()
     assert os.path.getsize(p) % container.ALIGN == 0
@@ -25,10 +26,47 @@ def test_container_rejects_corrupt_files(tmp_path):
     p = tmp_path / "x.emb"
     container.write(p, {"a": np.ones(100, np.float32)})
     good = p.read_bytes()
-    for bad in (b"XXXXXXXX" + good[8:], good[:20], good[:200], b""):
+    for bad in [b"XXXXXXXX" + good[8:], b""] + [good[:i] for i in range(0, 200, 7)]:
         p.write_bytes(bad)
         with pytest.raises(ValueError):
             container.read(p)
+
+
+def test_container_rejects_structural_errors(tmp_path):
+    import struct
+    p = tmp_path / "x.emb"
+    container.write(p, {"a": np.ones(16, np.float32)}, {"m": 1})
+    good = bytearray(p.read_bytes())
+    table = good.index(b"a") - 4                       # start of the tensor entry
+    dtype_at = table + 4 + 1
+    cases = {}
+    b = bytearray(good); struct.pack_into("<I", b, dtype_at, 9); cases["dtype"] = b
+    off_at = dtype_at + 8 + 8
+    b = bytearray(good); struct.pack_into("<Q", b, off_at, 65); cases["unaligned"] = b
+    b = bytearray(good); struct.pack_into("<Q", b, off_at, 1 << 20); cases["past eof"] = b
+    b = bytearray(good); struct.pack_into("<Q", b, off_at, 0); cases["overlaps header"] = b
+    b = bytearray(good); struct.pack_into("<Q", b, dtype_at + 8, 1 << 62); cases["huge dim"] = b
+    b = bytearray(good); b[good.index(b"m") + 1] = 9; cases["meta type"] = b
+    b = bytearray(good); struct.pack_into("<I", b, table, 1 << 30); cases["name length"] = b
+    for name, data in cases.items():
+        p.write_bytes(bytes(data))
+        with pytest.raises(ValueError):
+            container.read(p)
+
+
+def test_container_rejects_duplicate_names(tmp_path):
+    p = tmp_path / "x.emb"
+    container.write(p, {"a": np.ones(2, np.float32), "b": np.ones(2, np.float32)})
+    p.write_bytes(p.read_bytes().replace(b"\x01\0\0\0b", b"\x01\0\0\0a"))
+    with pytest.raises(ValueError):
+        container.read(p)
+
+
+def test_container_integer_metadata_extremes(tmp_path):
+    p = tmp_path / "x.emb"
+    container.write(p, {"a": np.ones(1, np.float32)}, {"neg": -5, "big": 2 ** 62, "np": np.int64(3)})
+    _, meta = container.read(p)
+    assert meta == {"neg": -5, "big": 2 ** 62, "np": 3} and all(type(v) is int for v in meta.values())
 
 
 # ---- tokenizer ----
@@ -64,6 +102,32 @@ def test_bpe_is_deterministic_and_saves(tmp_path):
         bpe.Tokenizer.load(tmp_path / "bad.bin")
 
 
+def test_tokenizer_load_rejects_bad_files(tmp_path):
+    import struct
+    bads = [b"EMBTOK01", b"",
+            b"EMBTOK01" + struct.pack("<III", 1, 999, 5),          # token does not exist yet
+            b"EMBTOK01" + struct.pack("<I", 2) + struct.pack("<IIII", 97, 98, 97, 98)]  # duplicate
+    for b in bads:
+        (tmp_path / "b.bin").write_bytes(b)
+        with pytest.raises(ValueError):
+            bpe.Tokenizer.load(tmp_path / "b.bin")
+
+
+def test_decode_rejects_out_of_range_ids():
+    tok = bpe.Tokenizer([(97, 98)])
+    for bad in ([-1], [257]):
+        with pytest.raises(ValueError):
+            tok.decode(bad)
+
+
+def test_pretokenize_whitespace_edges():
+    assert bpe.pretokenize(b" ") == [b" "]
+    assert bpe.pretokenize(b"a ") == [b"a", b" "]
+    assert bpe.pretokenize(b" \n") == [b" ", b"\n"]
+    assert bpe.pretokenize(b"\x0b\x0cx\x00") == [b"\x0b", b"\x0c", b"x", b"\x00"]
+    assert bpe.pretokenize(" é".encode()) == [" é".encode()]
+
+
 def test_merges_do_not_cross_pieces():
     tok = bpe.Tokenizer(bpe.train(b"a b a b a b a b", 10))
     assert all(len(tok.vocab[i]) <= 2 for i in tok.encode(b"a b a b"))  # " b" at most, never "a b"
@@ -72,7 +136,11 @@ def test_merges_do_not_cross_pieces():
 # ---- model and exported references ----
 def tiny(seed=0, vocab=260):
     torch.manual_seed(seed)
-    return Transformer(Config(vocab=vocab, dim=32, n_layers=2, n_heads=2, ffn=64, max_seq=96)).eval()
+    m = Transformer(Config(vocab=vocab, dim=32, n_layers=2, n_heads=2, ffn=64, max_seq=96)).eval()
+    with torch.no_grad():  # non-trivial norm weights, so a missing or swapped norm multiply is detected
+        for p in [m.final_norm] + [x for L in m.layers for x in (L.attn_norm, L.ffn_norm)]:
+            p.copy_(torch.rand_like(p) + 0.5)
+    return m
 
 
 def test_attention_is_causal():

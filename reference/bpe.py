@@ -82,6 +82,7 @@ class Tokenizer:
         return [t for p in pretokenize(text) for t in self._encode_piece(p)]
 
     def decode(self, ids):
+        if any(not 0 <= i < len(self.vocab) for i in ids): raise ValueError("token id out of range")
         return b"".join(self.vocab[i] for i in ids)
 
     def save(self, path):
@@ -92,7 +93,11 @@ class Tokenizer:
     @staticmethod
     def load(path):
         buf = open(path, "rb").read()
-        if buf[:8] != MAGIC: raise ValueError("bad tokenizer magic")
+        if len(buf) < 12 or buf[:8] != MAGIC: raise ValueError("bad tokenizer magic")
         n, = struct.unpack_from("<I", buf, 8)
         if len(buf) != 12 + 8 * n: raise ValueError("bad tokenizer size")
-        return Tokenizer([struct.unpack_from("<II", buf, 12 + 8 * i) for i in range(n)])
+        merges = [struct.unpack_from("<II", buf, 12 + 8 * i) for i in range(n)]
+        for i, (a, b) in enumerate(merges):
+            if a >= 256 + i or b >= 256 + i: raise ValueError(f"merge {i} uses a token that does not exist yet")
+        if len(set(merges)) != n: raise ValueError("duplicate merge")
+        return Tokenizer(merges)
