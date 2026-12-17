@@ -245,9 +245,67 @@ TEST_CASE("AVX2 and scalar kernels agree with each other") {
   for (std::size_t i = 0; i < c1.size(); ++i) REQUIRE(std::fabs(c1[i] - c2[i]) < 1e-4f);
 }
 
+struct ScalarGuard {  // restores dispatch even if a REQUIRE throws
+  ScalarGuard() { k::force_scalar(true); }
+  ~ScalarGuard() { k::force_scalar(false); }
+};
+
+TEST_CASE("a NaN logit makes the whole softmax row NaN") {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  for (auto& impl : impls()) {
+    if (!impl.available) continue;
+    for (std::size_t cols : {3u, 8u, 11u}) {
+      INFO(impl.name << " cols=" << cols);
+      std::vector<float> x(cols, 1.0f);
+      x[1] = nan;
+      impl.softmax(x.data(), 1, cols);
+      for (float v : x) REQUIRE(std::isnan(v));
+    }
+  }
+}
+
+TEST_CASE("silu is zero for very negative inputs and NaN for NaN") {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  for (auto& impl : impls()) {
+    if (!impl.available) continue;
+    INFO(impl.name);
+    std::vector<float> x = {-89.0f, -1e30f, nan, -88.5f, 2.0f, -1e10f, 5.0f, -3.0f, nan};
+    std::vector<float> o(x.size());
+    impl.silu(x.data(), o.data(), x.size());
+    for (std::size_t i : {0u, 1u, 3u, 5u}) REQUIRE(std::fabs(o[i]) < 1e-30f);
+    REQUIRE(std::isnan(o[2]));
+    REQUIRE(std::isnan(o[8]));
+    REQUIRE_THAT(o[4], Catch::Matchers::WithinRel(1.7615942f, 1e-6f));
+  }
+}
+
+TEST_CASE("AVX2 softmax, rmsnorm, silu and swiglu agree with the scalar versions") {
+  if (!k::avx2_supported()) SKIP("CPU has no AVX2/FMA");
+  for (std::size_t n : {1u, 9u, 64u, 197u}) {
+    auto x = random_vec(2 * n, 10, -20.0f, 20.0f), w = random_vec(n, 11, 0.5f, 1.5f), u = random_vec(2 * n, 12);
+    auto s1 = x, s2 = x;
+    k::scalar::softmax_rows(s1.data(), 2, n);
+    k::avx2::softmax_rows(s2.data(), 2, n);
+    std::vector<float> r1(2 * n), r2(2 * n), a1(2 * n), a2(2 * n), g1(2 * n), g2(2 * n);
+    k::scalar::rmsnorm_rows(x.data(), w.data(), r1.data(), 2, n, 1e-5f);
+    k::avx2::rmsnorm_rows(x.data(), w.data(), r2.data(), 2, n, 1e-5f);
+    k::scalar::silu(x.data(), a1.data(), 2 * n);
+    k::avx2::silu(x.data(), a2.data(), 2 * n);
+    k::scalar::swiglu(x.data(), u.data(), g1.data(), 2 * n);
+    k::avx2::swiglu(x.data(), u.data(), g2.data(), 2 * n);
+    for (std::size_t i = 0; i < 2 * n; ++i) {
+      INFO("n=" << n << " i=" << i);
+      REQUIRE(std::fabs(s1[i] - s2[i]) <= 1e-5f * s1[i] + 1e-9f);
+      REQUIRE(std::fabs(r1[i] - r2[i]) <= 1e-5f * std::fabs(r1[i]) + 1e-6f);
+      REQUIRE(std::fabs(a1[i] - a2[i]) <= 1e-5f * std::fabs(a1[i]) + 1e-6f);
+      REQUIRE(std::fabs(g1[i] - g2[i]) <= 1e-5f * std::fabs(g1[i]) + 1e-6f);
+    }
+  }
+}
+
 TEST_CASE("the dispatcher honours force_scalar") {
   const bool before = k::using_avx2();
-  k::force_scalar(true);
+  ScalarGuard guard;
   REQUIRE_FALSE(k::using_avx2());
   float x[3] = {1, 2, 3};
   k::softmax_rows(x, 1, 3);

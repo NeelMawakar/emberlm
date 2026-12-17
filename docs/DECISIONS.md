@@ -59,7 +59,8 @@ functions that are only called after `__builtin_cpu_supports`.
 `exp` for AVX2 is written by hand (Cephes `expf` polynomial; range reduce by ln 2, degree 5, scale by building 2^n in the
 exponent bits) so softmax and SiLU stay vectorized without a math library. Trade-off: it is accurate to about 1e-7
 relative error, not correctly rounded, and the scalar version uses `std::exp`, so the two agree to tolerance, not bit for
-bit. Later stages (speculative decoding, cached vs uncached) compare outputs from the *same* implementation, so this
+bit. Inputs below about -87 flush to 0 in the AVX2 `exp` (scalar returns denormals), and `silu` is exactly 0 below -88; `silu(-inf)` is
+not supported (scalar gives NaN, AVX2 gives 0). A NaN input propagates to NaN in both. Later stages (speculative decoding, cached vs uncached) compare outputs from the *same* implementation, so this
 difference never matters there.
 
 Softmax semantics: `-infinity` entries get probability exactly 0 (causal masking relies on it); a row that is entirely

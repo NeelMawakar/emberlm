@@ -45,7 +45,7 @@ CI runs all three. Design notes are in [docs/DECISIONS.md](docs/DECISIONS.md).
 matrix stored `[out, in]`), `softmax_rows`, `rmsnorm_rows`, `silu` and `swiglu`. Each has a scalar version
 (`ember::kernels::scalar`) and an AVX2+FMA version (`ember::kernels::avx2`); the plain names pick one at run
 time with `__builtin_cpu_supports`, so one binary runs on any x86-64 and on other CPUs falls back to scalar.
-`tests/test_kernels.cpp` runs every test against both versions and a double-precision reference. AVX2 `exp` is
+`tests/test_kernels.cpp` checks both versions against a double-precision reference and against each other. AVX2 `exp` is
 a Cephes-style polynomial, with relative error under about 2e-6 in the tests (see docs/DECISIONS.md).
 No speed figures yet: the benchmark roadmap item will measure them.
 

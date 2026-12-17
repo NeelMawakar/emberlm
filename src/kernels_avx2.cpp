@@ -37,8 +37,9 @@ EMBER_AVX2 inline float hmax(__m256 v) {
 
 EMBER_AVX2 inline __m256 exp8(__m256 x) {
   const __m256 underflow = _mm256_cmp_ps(x, _mm256_set1_ps(-87.3f), _CMP_LT_OQ);  // result 0 (also -inf)
-  x = _mm256_min_ps(x, _mm256_set1_ps(88.0f));
-  x = _mm256_max_ps(x, _mm256_set1_ps(-87.3f));
+  // min/max return their second operand when either is NaN, so x goes second: NaN passes through.
+  x = _mm256_min_ps(_mm256_set1_ps(88.0f), x);
+  x = _mm256_max_ps(_mm256_set1_ps(-87.3f), x);
   __m256 fn = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
                               _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
   __m256 r = _mm256_fnmadd_ps(fn, _mm256_set1_ps(0.693359375f), x);
@@ -59,7 +60,9 @@ EMBER_AVX2 inline __m256 exp8(__m256 x) {
 EMBER_AVX2 inline __m256 silu8(__m256 x) {
   __m256 e = exp8(_mm256_sub_ps(_mm256_setzero_ps(), x));
   // exp8 clamps its input at 88, so e is finite (about 1.6e38); 1 + e stays finite.
-  return _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0f), e));
+  __m256 y = _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0f), e));
+  // silu(x) is below 1e-37 in magnitude for x < -88; the clamp in exp8 would otherwise leave -6e-9 at -1e30.
+  return _mm256_andnot_ps(_mm256_cmp_ps(x, _mm256_set1_ps(-88.0f), _CMP_LT_OQ), y);
 }
 
 EMBER_AVX2 inline float dot(const float* a, const float* b, std::size_t k) {
