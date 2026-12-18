@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "ember/kernels.hpp"
+#include "ember/threads.hpp"
 
 namespace ember {
 namespace {
@@ -124,7 +125,6 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
 
   Tensor x({T, D}), h({T, D}), q({T, D}), k({T, D}), v({T, D}), att({T, D}), proj({T, D});
   Tensor gate({T, g.ffn}), up({T, g.ffn}), down({T, D});
-  std::vector<float> scores(start + T);
   const auto emit = [&](std::string_view name, const Tensor& t) { if (trace) trace(name, t); };
 
   for (std::size_t t = 0; t < T; ++t)
@@ -166,8 +166,11 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
       }
 
     // causal attention: the query at position start + t sees keys 0..start + t, so the softmax row has start + t + 1 entries
-    for (std::size_t hh = 0; hh < H; ++hh)
-      for (std::size_t t = 0; t < T; ++t) {
+    // Every (head, position) pair is independent and writes its own slice of `att`, so they split across threads.
+    parallel_for(H * T, 1, [&](std::size_t lo, std::size_t hi) {
+      std::vector<float> scores(start + T);
+      for (std::size_t idx = lo; idx < hi; ++idx) {
+        const std::size_t hh = idx / T, t = idx % T;
         const std::size_t n = start + t + 1;
         kernels::matmul_nt(q.data() + t * D + hh * hd, &kc[hh * cap * hd], scores.data(), 1, n, hd);
         for (std::size_t j = 0; j < n; ++j) scores[j] *= scale;
@@ -180,6 +183,7 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
           for (std::size_t d = 0; d < hd; ++d) out[d] += p * vr[d];
         }
       }
+    });
     L.wo.apply(att.data(), proj.data(), T, D, D);
     for (std::size_t i = 0; i < T * D; ++i) x.data()[i] += proj.data()[i];
     emit(tag + ".attn_resid", x);
