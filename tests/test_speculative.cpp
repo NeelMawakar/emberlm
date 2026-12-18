@@ -68,15 +68,15 @@ TEST_CASE("a draft identical to the target is always accepted, and fewer target 
   REQUIRE(st.target_positions == 3 + 4 * 5 + 4);
 }
 
-TEST_CASE("a draft that is always wrong still makes progress, one token per round") {
-  // With k = 6 and a random unrelated draft over a 13-token vocabulary, rejections happen constantly;
-  // statistics must stay consistent: tokens out = 1 + accepted + rounds (each round adds its guesses plus one).
+TEST_CASE("a poor draft still makes progress and the statistics add up") {
+  // A random unrelated draft over 13 tokens is rejected often; each round emits its accepted guesses plus one.
   const Model target = make(1, dims()), draft = make(7, dims());
   const auto prompt = ids(2, 13, 3);
   ember::SpecStats st;
   const auto got = ember::generate_speculative(target, draft, prompt, 20, 6, &st);
   REQUIRE(got.size() == 20);
   REQUIRE(1 + st.accepted + st.rounds >= got.size());  // the last round may be cut off by max_new
+  REQUIRE(st.draft_positions >= prompt.size() + st.proposed);
   REQUIRE(st.accepted < st.proposed);
 }
 

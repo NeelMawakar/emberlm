@@ -1,6 +1,6 @@
 // Speculative decoding benchmark:
-//   ember_spec TARGET.emb DRAFT.emb TOKENIZER.bin [--k 1,2,4,8] [--n 128] [--runs 7] [--prompts N] [--draft-quant 0|8|4]
-// For each prompt (text from the Shakespeare-style test prompts below) it decodes greedily with the target alone and
+//   ember_spec TARGET.emb DRAFT.emb TOKENIZER.bin [--k 1,2,4,8] [--n 128] [--runs 7] [--draft-quant 0|8|4] [--threads N]
+// For each prompt (four fixed Shakespeare prompts) it decodes greedily with the target alone and
 // with the draft helping, checks that the tokens are identical, and prints acceptance rate and speed (best of --runs).
 #include <algorithm>
 #include <chrono>
@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
       else if (f == "--threads") ember::set_num_threads(std::stoul(v));
       else throw std::invalid_argument("unknown option " + f);
     }
+    if (n < 2 || runs < 1) throw std::invalid_argument("--n must be at least 2 and --runs at least 1");
     const auto target = ember::Model::load(argv[1]);
     const auto draft = ember::Model::load(argv[2], {dq, 32});
     const auto tok = ember::Tokenizer::load(argv[3]);
@@ -47,6 +48,7 @@ int main(int argc, char** argv) {
     for (std::size_t k : ks)
       for (std::size_t p = 0; p < 4; ++p) {
         const auto prompt = tok.encode(prompts[p]);
+        if (prompt.size() + 1 >= std::min(target.config().max_seq, draft.config().max_seq)) throw std::invalid_argument("prompt does not fit the context");
         double best_plain = 1e30, best_spec = 1e30;
         std::vector<std::int32_t> a, b;
         ember::SpecStats st;
@@ -60,7 +62,7 @@ int main(int argc, char** argv) {
           best_spec = std::min(best_spec, secs(t0));
         }
         std::cout << k << "," << p << "," << double(a.size()) / best_plain << "," << double(b.size()) / best_spec << "," << best_plain / best_spec << ","
-                  << st.acceptance_rate() << "," << double(b.size() - 1) / double(st.rounds) << "," << (a == b ? "yes" : "NO") << "\n";
+                  << st.acceptance_rate() << "," << (st.rounds ? double(b.size() - 1) / double(st.rounds) : 0.0) << "," << (a == b ? "yes" : "NO") << "\n";
         if (a != b) return 1;
       }
   } catch (const std::exception& e) {
