@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization and threads done; speculative decoding is next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server is next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -167,6 +167,36 @@ rounds, so these runs cannot tell the three apart for the small model. The singl
 which would fit quantized decoding spending extra instructions converting integers when the weights are already cache-resident,
 but that is a hypothesis from one run each. A trustworthy speed comparison needs a quiet machine, pinned cores and a larger
 model; the benchmark roadmap item will revisit it. "Weight bytes" counts what is read per token; the process also still maps the float file, whose pages are only touched while loading.
+
+## Speculative decoding
+
+`ember::generate_speculative(target, draft, prompt, max_new, k, &stats)` (`include/ember/speculative.hpp`): a small draft model
+guesses `k` tokens one at a time, the target model processes `[last token, guesses...]` in one forward pass, and the longest prefix of
+guesses that equals the target's own greedy choice is kept, plus one more token from the target (its correction, or a bonus if all guesses were right).
+Every round therefore emits at least one token. Both KV caches are cut back to the accepted length after each round. Only the greedy case is implemented
+(Leviathan et al. 2023 and Chen et al. 2023 also give a rejection rule for sampling; it is not done here).
+
+**Greedy output is identical to plain decoding.** `tests/test_speculative.cpp` compares the tokens with `generate()` for four drafts (an unrelated random model,
+the target itself, a 4-bit copy of the target, a smaller model), prompts of several lengths and k from 0 to 20, and checks the stopping rules (`max_new`, callback, full context,
+a draft with a shorter context). The check is exact equality, which also depends on the kernels giving the same logits whether one position or
+several are processed together; the tests show it holds here, but it is a property of this implementation's kernels, not of the algorithm.
+
+Measured with `./build/ember_spec build/reference/small.emb build/reference/tiny.emb build/reference/tokenizer.bin --k 1,2,4,8 --n 128 --runs 7`
+on 2026-12-18 (4 vCPU Intel Xeon @ 2.30 GHz shared cloud VM, RelWithDebInfo, one thread, small model as target, tiny model as draft, 4 short Shakespeare prompts,
+128 new tokens, best of 7 interleaved runs; all outputs identical to plain decoding):
+
+| k | acceptance | tokens per round | speedup (range over 4 prompts) |
+|---|---|---|---|
+| 1 | 0.55 | 1.55 | 0.99 to 1.01 |
+| 2 | 0.47 | 1.93 | 0.87 to 0.99 |
+| 4 | 0.31 | 2.22 | 0.68 to 0.80 |
+| 8 | 0.18 | 2.42 | 0.44 to 0.58 |
+
+**Result: no speedup; it is slower, and more so for larger k.** Acceptance is about 0.5 at k=1 and falls as k grows. The tiny draft was trained for 1200 steps on the same text but is a different
+size of model, so it agrees with the small model only about half the time. And on this CPU, with one thread, decoding the small model is limited by arithmetic more than by memory reads: verifying
+k+1 positions costs close to k+1 single steps, whereas speculative decoding pays off when a single step is dominated by reading weights, which verification then shares.
+So the technique's premise (a pass over several positions costs little more than a pass over one) does not hold for this model on this machine. A larger target, a better-matched draft, or a memory-bound
+setting could change that; none was measured. Timing on this VM varies by 10 to 20% between runs.
 
 ## Reference models
 

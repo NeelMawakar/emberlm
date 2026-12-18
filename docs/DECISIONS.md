@@ -130,3 +130,8 @@ the ~50 tiny calls of a decode step made 4 threads only 1.07 to 1.24 times faste
 caller is busy elsewhere (about 40 microseconds per wake-up here; spinning is disabled off x86) and bad behaviour when threads outnumber cores. Nested
 `parallel_for` calls and calls from several threads are safe: the first runs inline, the second takes turns, so a future server must give each
 worker its own pool if it wants concurrent requests to run in parallel.
+
+## Speculative decoding: greedy only, exact comparison
+
+Only the greedy rule is implemented: a guess is accepted if it equals the target's argmax. The sampling version needs the rejection step of Leviathan et al. and Chen et al. and a way to keep seeds reproducible, which would be a separate piece of work.
+Equality with plain greedy is tested bit for bit rather than within a tolerance; a tolerance could hide the argmax flipping on near ties. The measured result on the small/tiny pair was a slowdown (see README), and that is reported rather than hidden. Caches hold every token except the last emitted one, so a round can always feed `[last, guesses]` to the target.
