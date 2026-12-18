@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization done; threads are next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization and threads done; speculative decoding is next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -68,6 +68,39 @@ EMBER_REQUIRE_REFERENCE=1 ./build/ember_tests       # fail instead of skipping
 
 CI builds barely-trained reference models (`--steps-scale 0.05`) and requires the match, since agreement does not
 depend on model quality.
+
+## Threads
+
+`include/ember/threads.hpp` has a small thread pool and one primitive, `parallel_for(n, align, fn)`. The default is one
+thread; `ember::set_num_threads(n)` (or `--threads N` on `ember_gen` and `ember_eval`) turns on more. Matrix multiplies
+(float, 8-bit and 4-bit) split output rows when there are many, and output columns when there are few (decoding is one row);
+attention splits over (head, position) pairs. Normalization, SwiGLU, RoPE and the residual adds stay serial, which limits the speedup.
+
+**Results do not depend on the thread count.** Every output element is still computed by one thread with the same arithmetic
+in the same order, and column splits fall on multiples of 8 so the AVX2 4-wide and 8-wide blocks sit where they would in
+one piece. `tests/test_threads.cpp` checks the bits of every kernel (scalar and AVX2, float, q8, q4, odd shapes) and of the full model's
+logits and greedy output for 2 to 7 threads against 1, and the thread-sanitizer CI job runs them.
+
+Workers spin for a few microseconds before sleeping: a decode step makes dozens of tiny parallel calls, and in a first version
+that slept between them decode got only 1.2 to 1.4 times faster on 4 threads (3.48 to 2.99 ms per token for float weights).
+
+Scaling, measured with `./build/ember_scaling --threads 1,2,3,4 --runs 15` on 2026-12-18 (4 vCPU Intel Xeon @ 2.30 GHz VM, shared
+host, Release build, GCC). The model is randomly initialised (speed does not depend on the weight values): dim 512, 6 layers, 8 heads, ffn 1376,
+vocab 4096, 128-token prompt then 64 decoded tokens; best of 15 runs. Timings on this shared VM moved by 10 to 20% between repeated runs.
+
+| weights | threads | decode ms/token | decode speedup | prefill ms (128 tokens) | prefill speedup |
+|---|---|---|---|---|---|
+| float32 | 1 | 3.62 | 1.00 | 271 | 1.00 |
+| float32 | 2 | 2.03 | 1.78 | 128 | 2.12 |
+| float32 | 4 | 1.18 | 3.06 | 88 | 3.09 |
+| 8-bit | 1 | 2.74 | 1.00 | 267 | 1.00 |
+| 8-bit | 2 | 1.79 | 1.54 | 136 | 1.96 |
+| 8-bit | 4 | 1.09 | 2.51 | 73 | 3.67 |
+| 4-bit | 1 | 3.59 | 1.00 | 395 | 1.00 |
+| 4-bit | 2 | 1.85 | 1.95 | 194 | 2.04 |
+| 4-bit | 4 | 1.06 | 3.40 | 103 | 3.85 |
+
+(3 threads are in the tool output too; they are left out here for space.) On a machine with fewer cores than threads, spinning wastes time; keep `--threads` at or below the core count.
 
 ## Generation
 

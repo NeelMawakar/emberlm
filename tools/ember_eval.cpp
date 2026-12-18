@@ -8,13 +8,14 @@
 #include <iterator>
 #include <string>
 
+#include "ember/threads.hpp"
 #include "ember/eval.hpp"
 #include "ember/generate.hpp"
 #include "ember/tokenizer.hpp"
 
 int main(int argc, char** argv) {
   if (argc < 4 || (argc - 4) % 2 != 0) {
-    std::cerr << "usage: ember_eval MODEL.emb TOKENIZER.bin TEXT [--quant 0|8|4] [--group G] [--window W] [--decode N] [--runs R]\n";
+    std::cerr << "usage: ember_eval MODEL.emb TOKENIZER.bin TEXT [--quant 0|8|4] [--group G] [--window W] [--decode N] [--runs R] [--threads N]\n";
     return 2;
   }
   try {
@@ -27,6 +28,7 @@ int main(int argc, char** argv) {
       else if (f == "--window") window = std::stoul(v);
       else if (f == "--decode") decode = std::stoul(v);
       else if (f == "--runs") runs = std::stoul(v);
+      else if (f == "--threads") ember::set_num_threads(std::stoul(v));
       else throw std::invalid_argument("unknown option " + f);
     }
     const auto model = ember::Model::load(argv[1], q);
