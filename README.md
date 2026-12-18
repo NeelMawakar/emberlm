@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization is next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization done; threads are next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -90,6 +90,48 @@ cmake --build build --target ember_gen
 Tests check that greedy generation with the cache equals recomputing the whole sequence at every step, that the same holds
 for sampled generation with a fixed seed, and (reference models present) that greedy generation reproduces PyTorch's
 continuation. No speed figures yet: the benchmark roadmap item will measure cached against uncached decoding.
+
+## Quantization
+
+`Model::load(path, {bits, group})` can hold the seven big per-layer matrices (wq wk wv wo w_gate w_up w_down) in 8 or 4
+bits. Each row is cut into groups of 32 weights; a group keeps one float scale `max|w| / qmax` and integers
+`round(w / scale)` (qmax 127 or 7), written from the description of group-wise absmax quantization in Dettmers &
+Zettlemoyer, "The case for 4-bit precision" (2022). Activations stay float (weight-only), so the matmul kernels
+(`matmul_nt_q8`, `matmul_nt_q4`, scalar and AVX2) turn integers into floats in registers and scale once per group.
+The embedding table (which is also the output projection) and the norm weights stay float32.
+Quantizing happens at load time from the float file; there is no separate quantized file format yet.
+
+Tests (`tests/test_quant.cpp`): error per weight at most half a step, exact all-zero and extreme groups, bad arguments
+rejected, the kernels equal a float matmul on the dequantized weights (scalar and AVX2, odd group sizes), model logits
+stay close to float32, and cached decoding still equals uncached decoding for quantized models.
+
+`ember_eval` measures one setting: bytes of weights read per token, perplexity on the held-out last 5% of the training
+text (windows of 64 tokens, 28 439 predictions), and greedy decoding speed (best of 15 runs of 100 tokens, one thread).
+
+```
+cmake --build build --target ember_eval
+for q in 0 8 4; do ./build/ember_eval build/reference/small.emb build/reference/tokenizer.bin build/data/input.txt --quant $q --runs 15 --decode 100; done
+```
+
+Measured 2026-12-18, 4 vCPU Intel Xeon @ 2.30 GHz cloud VM with AVX2, RelWithDebInfo build, models from `reference.build` run the same day:
+
+| model | weights | weight bytes | perplexity | decode speed |
+|---|---|---|---|---|
+| small | float32 | 11.02 MB | 19.84 | 1372 tokens/s |
+| small | 8-bit, group 32 | 3.39 MB (0.31x) | 19.84 | 2035 tokens/s |
+| small | 4-bit, group 32 | 2.06 MB (0.19x) | 20.11 | 1658 tokens/s |
+| tiny | float32 | 0.56 MB | 21.84 | 69 063 tokens/s |
+| tiny | 8-bit, group 32 | 0.25 MB | 21.86 | 29 275 tokens/s |
+| tiny | 4-bit, group 32 | 0.20 MB | 22.75 | 37 584 tokens/s |
+
+Group size for small at 4 bits: 16 gives perplexity 19.99 (2.39 MB), 64 gives 20.30 (1.90 MB). These were single runs of the perplexity.
+
+What to read from this: 8-bit costs nothing measurable in perplexity (19.838 against 19.839), 4-bit costs about 1.4% on the small model
+and 4% on the tiny one. Quantized weights are faster only for the small model, whose 11 MB of float weights do not fit
+in the CPU's cache; the tiny model fits, so there the extra integer-to-float conversion makes quantized decoding about 2x *slower*.
+The 4-bit kernel is slower than the 8-bit one because unpacking nibbles takes more instructions than the bandwidth saved. Speeds are single
+measurements on a shared VM and vary by roughly 5-10% between runs (the 0.768 ms and 0.729 ms first and second float32 runs of the small model).
+"Weight bytes" counts what is read per token; the process also still maps the float file, whose pages are only touched while loading.
 
 ## Reference models
 

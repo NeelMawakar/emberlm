@@ -104,3 +104,15 @@ GPT-2's exact regex, so GPT-2 vocabularies need their own pre-tokenizer when the
 and libc++. Sampling uses SplitMix64 and builds a double from 53 random bits. Top-p keeps the smallest prefix of tokens (sorted by
 probability, lowest id first on ties) whose total reaches p, including the token that crosses it, then renormalizes.
 Temperature 0 is greedy and ignores top-p and the seed.
+
+## Quantization: weight-only, groups of 32, symmetric, done at load time
+Decoding one token reads every weight once, so it is limited by memory bandwidth and shrinking the weights is where the
+gain is. Activations stay float: quantizing them too needs an integer dot product with a second scale and gives a little
+more speed, but costs accuracy and code, and the kernels stay easy to check against a float matmul on dequantized weights.
+Symmetric absmax per group of 32 (no zero point) means one float per group and a simple kernel; asymmetric would help weights
+that are far from zero-centered, which transformer weights are not. Smaller groups are more accurate and larger, measured in
+the README (group 16/32/64 at 4 bits). Four-bit values are clamped to [-7, 7], giving up one of 16 levels so zero and the
+range are symmetric. The embedding/output matrix stays float32: it is a lookup on the way in and the last, most error-sensitive
+matmul on the way out, and it is only 3.5% of the small model's bytes. Quantizing at load time avoids a second file format and
+lets one weights file serve all three modes, at the price of a slower load and no memory saving for the mapped file itself.
+The AVX2 kernels share the scalar kernels' per-group structure but sum in a different order, so tests compare them with a tolerance, not exactly.
