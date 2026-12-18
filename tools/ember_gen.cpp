@@ -3,12 +3,13 @@
 #include <iostream>
 #include <string>
 
+#include "ember/threads.hpp"
 #include "ember/generate.hpp"
 #include "ember/tokenizer.hpp"
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::cerr << "usage: ember_gen MODEL.emb TOKENIZER.bin PROMPT [--n N] [--temp T] [--top-p P] [--seed S]\n";
+    std::cerr << "usage: ember_gen MODEL.emb TOKENIZER.bin PROMPT [--n N] [--temp T] [--top-p P] [--seed S] [--threads N]\n";
     return 2;
   }
   try {
@@ -21,6 +22,7 @@ int main(int argc, char** argv) {
       else if (flag == "--temp") sc.temperature = std::stof(val);
       else if (flag == "--top-p") sc.top_p = std::stof(val);
       else if (flag == "--seed") sc.seed = std::stoull(val);
+      else if (flag == "--threads") ember::set_num_threads(std::stoul(val));
       else throw std::invalid_argument("unknown option " + flag);
     }
     const auto model = ember::Model::load(argv[1]);

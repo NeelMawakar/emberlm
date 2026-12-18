@@ -116,3 +116,17 @@ range are symmetric. The embedding/output matrix stays float32: it is a lookup o
 matmul on the way out, and it is 0.39 MB of the small model's 2.06 MB at 4 bits. Quantizing at load time avoids a second file format and
 lets one weights file serve all three modes, at the price of a slower load and no memory saving for the mapped file itself.
 The AVX2 kernels share the scalar kernels' per-group structure but sum in a different order, so tests compare them with a tolerance, not exactly.
+
+## Threads: a spinning pool that splits work without changing arithmetic
+Parallelism is a fixed pool plus `parallel_for` over aligned contiguous chunks, not OpenMP or a task graph: the repository has no
+dependency beyond the standard library, and the semantics are small enough to test completely (coverage, exceptions, nesting,
+concurrent callers). The rule that matters is that a thread owns whole output elements. No reduction is ever split across threads, so
+the floating-point sum order is the one the single-thread kernel uses and results are bit-identical for any thread count; the tests
+assert equality of bits, not a tolerance, which also makes any later race show up as a plain test failure. The cost is that the
+dimension split must be a multiple of the kernel's blocking (8 columns), and that small matrices (under 65536 multiply-adds) run inline.
+Splitting the reduction dimension would parallelise small-`n` matmuls better but would make results depend on the thread count.
+Workers spin about 4000 `pause` instructions before blocking. Measured on this 4 vCPU VM, sleeping on a condition variable between
+the ~50 tiny calls of a decode step made 4 threads only 1.07 to 1.24 times faster for decode (single run); spinning brought that to 2.5 to 3.4 times (best of 15). The price is burned CPU while a
+caller is busy elsewhere (about 40 microseconds per wake-up here; spinning is disabled off x86) and bad behaviour when threads outnumber cores. Nested
+`parallel_for` calls and calls from several threads are safe: the first runs inline, the second takes turns, so a future server must give each
+worker its own pool if it wants concurrent requests to run in parallel.
