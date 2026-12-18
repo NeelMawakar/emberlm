@@ -110,7 +110,7 @@ TEST_CASE("kernels give identical bits for any thread count") {
   namespace K = ember::kernels;
   struct Shape { std::size_t m, n, k; };
   // includes few rows and many (both split strategies), odd n (tail blocks), and k with a remainder
-  const Shape shapes[] = {{1, 515, 160}, {1, 131, 544}, {2, 261, 288}, {3, 259, 256}, {9, 77, 384}, {16, 70, 480}, {5, 3, 32}};
+  const Shape shapes[] = {{1, 515, 160}, {1, 131, 544}, {2, 261, 288}, {3, 259, 256}, {9, 77, 384}, {16, 70, 480}, {5, 3, 32}, {1, 1031, 96}};
   for (bool scalar : {false, true}) {
     K::force_scalar(scalar);
     for (const Shape& s : shapes) {
@@ -143,9 +143,9 @@ TEST_CASE("kernels give identical bits for any thread count") {
 
 TEST_CASE("model logits and generation do not depend on the thread count") {
   Dims d;
-  d.vocab = 64; d.dim = 64; d.layers = 2; d.heads = 4; d.ffn = 192; d.max_seq = 48;
+  d.vocab = 700; d.dim = 128; d.layers = 2; d.heads = 4; d.ffn = 384; d.max_seq = 48;
   const auto w = make_weights(d, 11);
-  const std::vector<std::int32_t> ids = {1, 5, 9, 2, 33, 7, 63, 0, 12, 40, 41, 8, 3, 3, 19, 20};
+  const std::vector<std::int32_t> ids = {1, 5, 9, 2, 33, 7, 63, 0, 12, 40, 41, 8, 3, 3, 19, 699};
   for (int bits : {0, 8, 4}) {
     INFO("quant bits " << bits);
     const auto model = write_and_load(make_file(d, w), "threads" + std::to_string(bits), ember::QuantOptions{bits, 32});
@@ -163,4 +163,10 @@ TEST_CASE("model logits and generation do not depend on the thread count") {
       REQUIRE(ember::generate(model, std::span<const std::int32_t>(ids).first(4), 20, s2) == ref_text);
     }
   }
+}
+
+TEST_CASE("set_num_threads from inside a chunk throws instead of deadlocking") {
+  ThreadsGuard guard(3);
+  REQUIRE_THROWS_AS(ember::parallel_for(3, 1, [](std::size_t, std::size_t) { ember::set_num_threads(2); }), std::logic_error);
+  REQUIRE(ember::num_threads() == 3);
 }

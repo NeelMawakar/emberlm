@@ -126,7 +126,7 @@ assert equality of bits, not a tolerance, which also makes any later race show u
 dimension split must be a multiple of the kernel's blocking (8 columns), and that small matrices (under 65536 multiply-adds) run inline.
 Splitting the reduction dimension would parallelise small-`n` matmuls better but would make results depend on the thread count.
 Workers spin about 4000 `pause` instructions before blocking. Measured on this 4 vCPU VM, sleeping on a condition variable between
-the ~50 tiny calls of a decode step made 4 threads only 1.16 to 1.24 times faster (single run); spinning brought that to 2.5 to 3.4 times (best of 15). The price is burned CPU while a
-caller is busy elsewhere (bounded to a few tens of microseconds per wake-up) and bad behaviour when threads outnumber cores. Nested
+the ~50 tiny calls of a decode step made 4 threads only 1.07 to 1.24 times faster for decode (single run); spinning brought that to 2.5 to 3.4 times (best of 15). The price is burned CPU while a
+caller is busy elsewhere (about 40 microseconds per wake-up here; spinning is disabled off x86) and bad behaviour when threads outnumber cores. Nested
 `parallel_for` calls and calls from several threads are safe: the first runs inline, the second takes turns, so a future server must give each
 worker its own pool if it wants concurrent requests to run in parallel.

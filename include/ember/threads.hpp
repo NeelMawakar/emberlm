@@ -10,7 +10,8 @@
 //
 // The default is one thread (everything runs inline). If fn throws, the first exception is
 // rethrown to the caller after every chunk has finished. A call made from inside a chunk runs inline,
-// and calls from different threads take turns.
+// and calls from different threads take turns. set_num_threads from inside a chunk throws std::logic_error.
+// If set_num_threads cannot start every thread it throws and leaves the pool at one thread.
 
 #include <cstddef>
 #include <functional>

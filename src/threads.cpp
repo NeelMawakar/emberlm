@@ -7,13 +7,20 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
 namespace ember {
 namespace {
 
-constexpr int kSpin = 4000;  // pause iterations (a few microseconds) before blocking
+// Pause iterations before blocking. About 40 microseconds on the 2.3 GHz VM used for the measurements, and
+// longer on CPUs with a slower `pause`. Without a `pause` instruction (not x86) spinning is off.
+#if defined(__x86_64__)
+constexpr int kSpin = 4000;
+#else
+constexpr int kSpin = 0;
+#endif
 inline void relax() {
 #if defined(__x86_64__)
   __builtin_ia32_pause();
@@ -29,10 +36,11 @@ class Pool {
   ~Pool() { stop(); }
 
   void resize(std::size_t n) {
+    if (t_in_worker) throw std::logic_error("set_num_threads called from inside parallel_for");
     std::lock_guard<std::mutex> call(call_mu_);
     stop();
     n = std::clamp<std::size_t>(n, 1, 256);
-    threads_ = n;
+    threads_ = 1;
     stopping_.store(false);
     // read here, not in the worker: a job posted before the new thread first runs must still be seen by it
     std::uint64_t gen;
@@ -40,7 +48,14 @@ class Pool {
       std::lock_guard<std::mutex> lk(mu_);
       gen = generation_;
     }
-    for (std::size_t i = 1; i < n; ++i) workers_.emplace_back([this, i, gen] { loop(i, gen); });
+    try {
+      for (std::size_t i = 1; i < n; ++i) workers_.emplace_back([this, i, gen] { loop(i, gen); });
+    } catch (...) {  // could not start them all: go back to one thread rather than wait for workers that do not exist
+      stop();
+      stopping_.store(false);
+      throw;
+    }
+    threads_ = n;
   }
 
   std::size_t size() const { return threads_.load(); }

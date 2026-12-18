@@ -79,10 +79,10 @@ attention splits over (head, position) pairs. Normalization, SwiGLU, RoPE and th
 **Results do not depend on the thread count.** Every output element is still computed by one thread with the same arithmetic
 in the same order, and column splits fall on multiples of 8 so the AVX2 4-wide and 8-wide blocks sit where they would in
 one piece. `tests/test_threads.cpp` checks the bits of every kernel (scalar and AVX2, float, q8, q4, odd shapes) and of the full model's
-logits and greedy output for 2 to 7 threads against 1, and the thread-sanitizer CI job runs them.
+logits and greedy output for 2, 4 and 5 threads (kernels: 2, 3, 4, 7) against 1, and the thread-sanitizer CI job runs them.
 
-Workers spin for a few microseconds before sleeping: a decode step makes dozens of tiny parallel calls, and in a first version
-that slept between them decode got only 1.2 to 1.4 times faster on 4 threads (3.48 to 2.99 ms per token for float weights).
+Workers spin for about 40 microseconds (x86 only) before sleeping: a decode step makes dozens of tiny parallel calls, and in a first version
+that slept between them decode got only 1.16 to 1.38 times faster on 2 to 4 threads (a single run: 3.48 ms per token on one thread, 2.99 on four, float weights).
 
 Scaling, measured with `./build/ember_scaling --threads 1,2,3,4 --runs 15` on 2026-12-18 (4 vCPU Intel Xeon @ 2.30 GHz VM, shared
 host, Release build, GCC). The model is randomly initialised (speed does not depend on the weight values): dim 512, 6 layers, 8 heads, ffn 1376,
