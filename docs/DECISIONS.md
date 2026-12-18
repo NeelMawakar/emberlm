@@ -109,10 +109,10 @@ Temperature 0 is greedy and ignores top-p and the seed.
 Decoding one token reads every weight once, so it is limited by memory bandwidth and shrinking the weights is where the
 gain is. Activations stay float: quantizing them too needs an integer dot product with a second scale and gives a little
 more speed, but costs accuracy and code, and the kernels stay easy to check against a float matmul on dequantized weights.
-Symmetric absmax per group of 32 (no zero point) means one float per group and a simple kernel; asymmetric would help weights
-that are far from zero-centered, which transformer weights are not. Smaller groups are more accurate and larger, measured in
-the README (group 16/32/64 at 4 bits). Four-bit values are clamped to [-7, 7], giving up one of 16 levels so zero and the
+Symmetric absmax per group of 32 (no zero point) means one float per group and a simple kernel; asymmetric would only help groups whose weights are far from zero-centered; I did not measure whether
+that matters here. Smaller groups are more accurate but store more scales: at 4 bits the README measures
+perplexity 19.99, 20.11 and 20.30 for groups 16, 32 and 64, at 2.39, 2.06 and 1.90 MB. Four-bit values are clamped to [-7, 7], giving up one of 16 levels so zero and the
 range are symmetric. The embedding/output matrix stays float32: it is a lookup on the way in and the last, most error-sensitive
-matmul on the way out, and it is only 3.5% of the small model's bytes. Quantizing at load time avoids a second file format and
+matmul on the way out, and it is 0.39 MB of the small model's 2.06 MB at 4 bits. Quantizing at load time avoids a second file format and
 lets one weights file serve all three modes, at the price of a slower load and no memory saving for the mapped file itself.
 The AVX2 kernels share the scalar kernels' per-group structure but sum in a different order, so tests compare them with a tolerance, not exactly.
