@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 #define EMBER_AVX2 __attribute__((target("avx2,fma")))
@@ -216,11 +217,72 @@ EMBER_AVX2 void swiglu(const float* gate, const float* up, float* out, std::size
   }
 }
 
+// 8 int8 values -> 8 floats.
+EMBER_AVX2 inline __m256 load_q8(const std::int8_t* p) {
+  return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p))));
+}
+// 4 bytes = 8 nibbles (even element in the low half) -> 8 floats, minus the offset 8.
+EMBER_AVX2 inline __m256 load_q4(const std::uint8_t* p) {
+  std::int32_t w;
+  std::memcpy(&w, p, 4);
+  const __m128i b = _mm_cvtsi32_si128(w);
+  const __m128i lo = _mm_and_si128(b, _mm_set1_epi8(0x0F));
+  const __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), _mm_set1_epi8(0x0F));
+  const __m128i inter = _mm_unpacklo_epi8(lo, hi);  // lo0 hi0 lo1 hi1 ...
+  const __m256i v = _mm256_sub_epi32(_mm256_cvtepu8_epi32(inter), _mm256_set1_epi32(8));
+  return _mm256_cvtepi32_ps(v);
+}
+
+EMBER_AVX2 void matmul_nt_q8(const float* a, const std::int8_t* q, const float* scales, float* c, std::size_t m,
+                             std::size_t n, std::size_t k, std::size_t group) {
+  const std::size_t gpr = k / group;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t j = 0; j < n; ++j) {
+      float acc = 0.0f;
+      for (std::size_t g = 0; g < gpr; ++g) {
+        const float* ap = a + i * k + g * group;
+        const std::int8_t* qp = q + j * k + g * group;
+        __m256 s = _mm256_setzero_ps();
+        std::size_t t = 0;
+        for (; t + 8 <= group; t += 8) s = _mm256_fmadd_ps(_mm256_loadu_ps(ap + t), load_q8(qp + t), s);
+        float r = hsum(s);
+        for (; t < group; ++t) r += ap[t] * static_cast<float>(qp[t]);
+        acc += r * scales[j * gpr + g];
+      }
+      c[i * n + j] = acc;
+    }
+}
+
+EMBER_AVX2 void matmul_nt_q4(const float* a, const std::uint8_t* q, const float* scales, float* c, std::size_t m,
+                             std::size_t n, std::size_t k, std::size_t group) {
+  const std::size_t gpr = k / group;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t j = 0; j < n; ++j) {
+      float acc = 0.0f;
+      for (std::size_t g = 0; g < gpr; ++g) {
+        const float* ap = a + i * k + g * group;
+        const std::size_t base = j * k + g * group;  // even, because group is even and k is a multiple of it
+        __m256 s = _mm256_setzero_ps();
+        std::size_t t = 0;
+        for (; t + 8 <= group; t += 8) s = _mm256_fmadd_ps(_mm256_loadu_ps(ap + t), load_q4(q + (base + t) / 2), s);
+        float r = hsum(s);
+        for (; t < group; ++t) {
+          const std::size_t idx = base + t;
+          r += ap[t] * static_cast<float>(((q[idx / 2] >> (idx % 2 == 0 ? 0 : 4)) & 0xF) - 8);
+        }
+        acc += r * scales[j * gpr + g];
+      }
+      c[i * n + j] = acc;
+    }
+}
+
 }  // namespace ember::kernels::avx2
 
 #else  // not x86-64: the dispatcher never calls these
 
 namespace ember::kernels::avx2 {
+void matmul_nt_q8(const float*, const std::int8_t*, const float*, float*, std::size_t, std::size_t, std::size_t, std::size_t) {}
+void matmul_nt_q4(const float*, const std::uint8_t*, const float*, float*, std::size_t, std::size_t, std::size_t, std::size_t) {}
 void matmul_nt(const float*, const float*, float*, std::size_t, std::size_t, std::size_t) {}
 void softmax_rows(float*, std::size_t, std::size_t) {}
 void rmsnorm_rows(const float*, const float*, float*, std::size_t, std::size_t, float) {}

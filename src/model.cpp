@@ -26,10 +26,25 @@ Tensor weight(const Container& c, const std::string& name, std::initializer_list
 
 }  // namespace
 
-Model Model::load(const std::string& path) { return from_container(Container::open(path)); }
+Model Model::load(const std::string& path, QuantOptions quant) { return from_container(Container::open(path), quant); }
 
-Model Model::from_container(Container c) {
+void Model::Weight::apply(const float* a, float* c, std::size_t m, std::size_t n, std::size_t k) const {
+  if (q.empty()) kernels::matmul_nt(a, f.data(), c, m, n, k);
+  else q.matmul(a, c, m);
+}
+
+std::size_t Model::weight_bytes() const {
+  std::size_t total = (tok_emb_.size() + final_norm_.size()) * sizeof(float);
+  for (const Layer& L : layers_)
+    total += (L.attn_norm.size() + L.ffn_norm.size()) * sizeof(float) + L.wq.bytes() + L.wk.bytes() + L.wv.bytes() +
+             L.wo.bytes() + L.w_gate.bytes() + L.w_up.bytes() + L.w_down.bytes();
+  return total;
+}
+
+Model Model::from_container(Container c, QuantOptions quant) {
+  if (quant.bits != 0 && quant.bits != 4 && quant.bits != 8) throw std::invalid_argument("quantization bits must be 0, 4 or 8");
   Model m;
+  m.quant_ = quant;
   m.file_ = std::move(c);
   const Container& f = m.file_;
   Config& g = m.cfg_;
@@ -49,13 +64,20 @@ Model Model::from_container(Container c) {
 
   m.tok_emb_ = weight(f, "tok_emb", {g.vocab, g.dim});
   m.final_norm_ = weight(f, "final_norm", {g.dim});
+  const auto mat = [&](const std::string& name, std::size_t rows, std::size_t cols) {
+    Weight w{weight(f, name, {rows, cols}), {}};
+    if (quant.bits != 0) {
+      w.q = QMatrix::quantize(w.f.data(), rows, cols, quant.bits, quant.group);
+      w.f = Tensor();  // the float copy is no longer used; its file pages can be dropped
+    }
+    return w;
+  };
   for (std::size_t i = 0; i < g.n_layers; ++i) {
     const std::string p = "layers." + std::to_string(i) + ".";
     m.layers_.push_back({weight(f, p + "attn_norm", {g.dim}), weight(f, p + "ffn_norm", {g.dim}),
-                         weight(f, p + "wq", {g.dim, g.dim}), weight(f, p + "wk", {g.dim, g.dim}),
-                         weight(f, p + "wv", {g.dim, g.dim}), weight(f, p + "wo", {g.dim, g.dim}),
-                         weight(f, p + "w_gate", {g.ffn, g.dim}), weight(f, p + "w_up", {g.ffn, g.dim}),
-                         weight(f, p + "w_down", {g.dim, g.ffn})});
+                         mat(p + "wq", g.dim, g.dim), mat(p + "wk", g.dim, g.dim), mat(p + "wv", g.dim, g.dim),
+                         mat(p + "wo", g.dim, g.dim), mat(p + "w_gate", g.ffn, g.dim), mat(p + "w_up", g.ffn, g.dim),
+                         mat(p + "w_down", g.dim, g.ffn)});
   }
 
   // angle(pos, i) = pos * theta^(-2i / head_dim), computed in double and rounded once
@@ -129,9 +151,9 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
     const std::string tag = "layer" + std::to_string(li);
 
     kernels::rmsnorm_rows(x.data(), L.attn_norm.data(), h.data(), T, D, g.norm_eps);
-    kernels::matmul_nt(h.data(), L.wq.data(), q.data(), T, D, D);
-    kernels::matmul_nt(h.data(), L.wk.data(), k.data(), T, D, D);
-    kernels::matmul_nt(h.data(), L.wv.data(), v.data(), T, D, D);
+    L.wq.apply(h.data(), q.data(), T, D, D);
+    L.wk.apply(h.data(), k.data(), T, D, D);
+    L.wv.apply(h.data(), v.data(), T, D, D);
     rope(q.data());
     rope(k.data());
     // append this layer's new keys and values to the cache, head-major
@@ -158,15 +180,15 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
           for (std::size_t d = 0; d < hd; ++d) out[d] += p * vr[d];
         }
       }
-    kernels::matmul_nt(att.data(), L.wo.data(), proj.data(), T, D, D);
+    L.wo.apply(att.data(), proj.data(), T, D, D);
     for (std::size_t i = 0; i < T * D; ++i) x.data()[i] += proj.data()[i];
     emit(tag + ".attn_resid", x);
 
     kernels::rmsnorm_rows(x.data(), L.ffn_norm.data(), h.data(), T, D, g.norm_eps);
-    kernels::matmul_nt(h.data(), L.w_gate.data(), gate.data(), T, g.ffn, D);
-    kernels::matmul_nt(h.data(), L.w_up.data(), up.data(), T, g.ffn, D);
+    L.w_gate.apply(h.data(), gate.data(), T, g.ffn, D);
+    L.w_up.apply(h.data(), up.data(), T, g.ffn, D);
     kernels::swiglu(gate.data(), up.data(), gate.data(), T * g.ffn);
-    kernels::matmul_nt(gate.data(), L.w_down.data(), down.data(), T, D, g.ffn);
+    L.w_down.apply(gate.data(), down.data(), T, D, g.ffn);
     for (std::size_t i = 0; i < T * D; ++i) x.data()[i] += down.data()[i];
     emit(tag + ".out", x);
   }

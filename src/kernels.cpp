@@ -22,6 +22,14 @@ bool using_avx2() { return avx2_supported() && !g_force_scalar.load(); }
 void matmul_nt(const float* a, const float* b, float* c, std::size_t m, std::size_t n, std::size_t k) {
   using_avx2() ? avx2::matmul_nt(a, b, c, m, n, k) : scalar::matmul_nt(a, b, c, m, n, k);
 }
+void matmul_nt_q8(const float* a, const std::int8_t* q, const float* s, float* c, std::size_t m, std::size_t n,
+                  std::size_t k, std::size_t g) {
+  using_avx2() ? avx2::matmul_nt_q8(a, q, s, c, m, n, k, g) : scalar::matmul_nt_q8(a, q, s, c, m, n, k, g);
+}
+void matmul_nt_q4(const float* a, const std::uint8_t* q, const float* s, float* c, std::size_t m, std::size_t n,
+                  std::size_t k, std::size_t g) {
+  using_avx2() ? avx2::matmul_nt_q4(a, q, s, c, m, n, k, g) : scalar::matmul_nt_q4(a, q, s, c, m, n, k, g);
+}
 void softmax_rows(float* x, std::size_t rows, std::size_t cols) {
   using_avx2() ? avx2::softmax_rows(x, rows, cols) : scalar::softmax_rows(x, rows, cols);
 }

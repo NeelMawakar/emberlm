@@ -59,7 +59,7 @@ inline Builder make_file(const Dims& d, const Weights& w) {
 
 // Owns the bytes so the Container stays valid; Model::from_container takes a Container by value,
 // so tests go through a file on disk, which is also what production does.
-inline ember::Model write_and_load(const Builder& b, const std::string& tag) {
+inline ember::Model write_and_load(const Builder& b, const std::string& tag, ember::QuantOptions quant = {}) {
   const auto path = (std::filesystem::temp_directory_path() / ("ember_test_model_" + tag + ".emb")).string();
   auto bytes = b.build();
   {
@@ -68,6 +68,6 @@ inline ember::Model write_and_load(const Builder& b, const std::string& tag) {
     std::fclose(f);
   }
   struct Cleanup { std::string p; ~Cleanup() { std::filesystem::remove(p); } } cleanup{path};
-  return ember::Model::load(path);  // the mapping outlives the unlinked file
+  return ember::Model::load(path, quant);  // the mapping outlives the unlinked file
 }
 
