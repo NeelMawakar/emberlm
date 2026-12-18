@@ -9,6 +9,7 @@
 // not required (the AVX2 code uses unaligned loads, which cost nothing on aligned data).
 
 #include <cstddef>
+#include <cstdint>
 
 namespace ember::kernels {
 
@@ -18,6 +19,14 @@ bool using_avx2();               // what the dispatching functions will do now
 
 // c[m,n] = a[m,k] * b[n,k]^T. Weights are stored [out, in], so this is x @ W^T.
 void matmul_nt(const float* a, const float* b, float* c, std::size_t m, std::size_t n, std::size_t k);
+
+// Quantized matmul: c[m,n] = a[m,k] * W^T where W[n,k] is stored as groups of `group` integers with one
+// float scale each (see quant.hpp). q8: int8 values; q4: two 4-bit values per byte, offset by 8.
+// k must be a multiple of group. Scalar and AVX2 sum in different orders, so they agree to float rounding.
+void matmul_nt_q8(const float* a, const std::int8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
+                  std::size_t k, std::size_t group);
+void matmul_nt_q4(const float* a, const std::uint8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
+                  std::size_t k, std::size_t group);
 
 // Softmax over each of `rows` rows of length `cols`, in place. Entries equal to
 // -infinity get probability 0; a row whose entries are all -infinity gives NaN.
@@ -34,6 +43,10 @@ void silu(const float* x, float* out, std::size_t n);
 void swiglu(const float* gate, const float* up, float* out, std::size_t n);
 
 namespace scalar {
+void matmul_nt_q8(const float* a, const std::int8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
+                  std::size_t k, std::size_t group);
+void matmul_nt_q4(const float* a, const std::uint8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
+                  std::size_t k, std::size_t group);
 void matmul_nt(const float* a, const float* b, float* c, std::size_t m, std::size_t n, std::size_t k);
 void softmax_rows(float* x, std::size_t rows, std::size_t cols);
 void rmsnorm_rows(const float* x, const float* weight, float* out, std::size_t rows, std::size_t dim,
@@ -44,6 +57,10 @@ void swiglu(const float* gate, const float* up, float* out, std::size_t n);
 
 // Only call these when avx2_supported() is true.
 namespace avx2 {
+void matmul_nt_q8(const float* a, const std::int8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
+                  std::size_t k, std::size_t group);
+void matmul_nt_q4(const float* a, const std::uint8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
+                  std::size_t k, std::size_t group);
 void matmul_nt(const float* a, const float* b, float* c, std::size_t m, std::size_t n, std::size_t k);
 void softmax_rows(float* x, std::size_t rows, std::size_t cols);
 void rmsnorm_rows(const float* x, const float* weight, float* out, std::size_t rows, std::size_t dim,

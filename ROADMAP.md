@@ -9,7 +9,7 @@ Work goes in order. Each item ships with tests and documentation. The project is
 - [x] **Tensor kernels.** Matrix multiply, softmax, normalization and activation, in scalar and AVX2 versions tested against each other.
 - [x] **Forward pass.** Memory-mapped weights and a full transformer that matches the PyTorch reference layer by layer.
 - [x] **Generation.** Byte-pair tokenizer, KV cache, and greedy, temperature and top-p sampling. Cached and uncached results must match.
-- [ ] **Quantization.** 8-bit and 4-bit weights, with speed, memory and perplexity beside full precision.
+- [x] **Quantization.** 8-bit and 4-bit weights, with speed, memory and perplexity beside full precision.
 - [ ] **Threads.** Parallel kernels, clean under the thread sanitizer, with scaling measured.
 - [ ] **Speculative decoding.** Draft and verify, proven to leave greedy output unchanged, with acceptance rate and speedup reported.
 - [ ] **Server.** Streaming HTTP API with continuous batching, cancellation and memory limits.

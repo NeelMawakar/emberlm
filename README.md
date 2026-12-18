@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization is next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization done; threads are next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -90,6 +90,50 @@ cmake --build build --target ember_gen
 Tests check that greedy generation with the cache equals recomputing the whole sequence at every step, that the same holds
 for sampled generation with a fixed seed, and (reference models present) that greedy generation reproduces PyTorch's
 continuation. No speed figures yet: the benchmark roadmap item will measure cached against uncached decoding.
+
+## Quantization
+
+`Model::load(path, {bits, group})` can hold the seven big per-layer matrices (wq wk wv wo w_gate w_up w_down) in 8 or 4
+bits. Each row is cut into groups of 32 weights; a group keeps one float scale `max|w| / qmax` and integers
+`round(w / scale)` (qmax 127 or 7), written from the description of group-wise absmax quantization in Dettmers &
+Zettlemoyer, "The case for 4-bit precision" (2022). Activations stay float (weight-only), so the matmul kernels
+(`matmul_nt_q8`, `matmul_nt_q4`, scalar and AVX2) turn integers into floats in registers and scale once per group.
+The embedding table (which is also the output projection) and the norm weights stay float32.
+Quantizing happens at load time from the float file; there is no separate quantized file format yet.
+
+Tests (`tests/test_quant.cpp`): error per weight at most half a step, exact all-zero and extreme groups, bad arguments
+rejected, the kernels equal a float matmul on the dequantized weights (scalar and AVX2, including group sizes that are not a multiple of 8), model logits
+stay close to float32, and cached decoding still equals uncached decoding for quantized models.
+
+`ember_eval` measures one setting: bytes of weights read per token, perplexity on the held-out last 5% of the training
+text (windows of 64 tokens, 28 439 predictions), and greedy decoding speed (best of `--runs` runs, one thread).
+
+```
+cmake --build build --target ember_eval
+for q in 0 8 4; do ./build/ember_eval build/reference/small.emb build/reference/tokenizer.bin build/data/input.txt --quant $q --runs 30 --decode 100; done
+```
+
+Measured 2026-12-18, 4 vCPU Intel Xeon @ 2.30 GHz cloud VM with AVX2, RelWithDebInfo build, models from `reference.build` run the same day.
+Memory and perplexity are deterministic; decode speed is not (see below), so it is given as the range of three interleaved rounds, each the best of 30 runs of 100 tokens:
+
+| model | weights | weight bytes | perplexity | decode speed, tokens/s (3 rounds) |
+|---|---|---|---|---|
+| small | float32 | 11.02 MB | 19.84 | 1593 to 2753 |
+| small | 8-bit, group 32 | 3.39 MB (0.31x) | 19.84 | 1614 to 2635 |
+| small | 4-bit, group 32 | 2.06 MB (0.19x) | 20.11 | 2014 to 2117 |
+| tiny | float32 | 0.56 MB | 21.84 | one run: 69 063 |
+| tiny | 8-bit, group 32 | 0.25 MB | 21.86 | one run: 29 275 |
+| tiny | 4-bit, group 32 | 0.20 MB | 22.75 | one run: 37 584 |
+
+Group size for small at 4 bits: 16 gives perplexity 19.99 (2.39 MB), 64 gives 20.30 (1.90 MB), 32 gives 20.11 (2.06 MB).
+
+What to read from this: 8-bit costs nothing measurable in perplexity (19.838 against 19.839); 4-bit costs about 1.4% on the small model
+and 4% on the tiny one; memory falls to 0.31x and 0.19x for the small model (less for tiny, whose embedding table stays float).
+**Speed: no reliable difference was found.** On this shared VM the same configuration varies by more than 50% between
+rounds, so these runs cannot tell the three apart for the small model. The single tiny-model runs favour float32 (about 2x),
+which would fit quantized decoding spending extra instructions converting integers when the weights are already cache-resident,
+but that is a hypothesis from one run each. A trustworthy speed comparison needs a quiet machine, pinned cores and a larger
+model; the benchmark roadmap item will revisit it. "Weight bytes" counts what is read per token; the process also still maps the float file, whose pages are only touched while loading.
 
 ## Reference models
 

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "ember/container.hpp"
+#include "ember/quant.hpp"
 #include "ember/tensor.hpp"
 
 namespace ember {
@@ -45,11 +46,24 @@ class KVCache {
   std::vector<float> k_, v_;  // [layer][head][cap][head_dim]
 };
 
+// How the big per-layer weight matrices (wq wk wv wo w_gate w_up w_down) are held in memory.
+// bits 0 keeps float32 straight from the memory map; 8 or 4 quantizes them at load time (see quant.hpp).
+// The embedding table, which is also the output projection, and the norm weights stay float32.
+struct QuantOptions {
+  int bits = 0;
+  std::size_t group = 32;
+};
+
 class Model {
  public:
-  // Throws FormatError if the metadata is inconsistent or a weight is missing or has the wrong shape.
-  static Model load(const std::string& path);
-  static Model from_container(Container c);
+  // Throws FormatError if the metadata is inconsistent or a weight is missing or has the wrong shape,
+  // and std::invalid_argument if the quantization options do not fit the model's sizes.
+  static Model load(const std::string& path, QuantOptions quant = {});
+  static Model from_container(Container c, QuantOptions quant = {});
+
+  // Bytes of weights this model reads per token (quantized matrices as stored, everything else float32).
+  std::size_t weight_bytes() const;
+  const QuantOptions& quant() const { return quant_; }
 
   const Config& config() const { return cfg_; }
 
@@ -65,9 +79,17 @@ class Model {
   Tensor forward(std::span<const std::int32_t> ids, KVCache& cache, const Trace& trace = nullptr) const;
 
  private:
-  struct Layer {
-    Tensor attn_norm, ffn_norm, wq, wk, wv, wo, w_gate, w_up, w_down;
+  struct Weight {  // a float32 view of the file, or its quantized copy
+    Tensor f;
+    QMatrix q;
+    void apply(const float* a, float* c, std::size_t m, std::size_t n, std::size_t k) const;
+    std::size_t bytes() const { return q.empty() ? f.size() * sizeof(float) : q.bytes(); }
   };
+  struct Layer {
+    Tensor attn_norm, ffn_norm;
+    Weight wq, wk, wv, wo, w_gate, w_up, w_down;
+  };
+  QuantOptions quant_;
   Container file_;  // owns the mapping every weight Tensor points into
   Config cfg_;
   Tensor tok_emb_, final_norm_;

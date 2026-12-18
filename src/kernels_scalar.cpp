@@ -16,6 +16,41 @@ void matmul_nt(const float* a, const float* b, float* c, std::size_t m, std::siz
   }
 }
 
+// Each group's integer dot product is summed first and scaled once: sum_g scale_g * sum_i a_i q_i.
+void matmul_nt_q8(const float* a, const std::int8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
+                  std::size_t k, std::size_t group) {
+  const std::size_t gpr = k / group;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t j = 0; j < n; ++j) {
+      float acc = 0.0f;
+      for (std::size_t g = 0; g < gpr; ++g) {
+        float s = 0.0f;
+        for (std::size_t t = 0; t < group; ++t) s += a[i * k + g * group + t] * static_cast<float>(q[j * k + g * group + t]);
+        acc += s * scales[j * gpr + g];
+      }
+      c[i * n + j] = acc;
+    }
+}
+
+void matmul_nt_q4(const float* a, const std::uint8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
+                  std::size_t k, std::size_t group) {
+  const std::size_t gpr = k / group;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t j = 0; j < n; ++j) {
+      float acc = 0.0f;
+      for (std::size_t g = 0; g < gpr; ++g) {
+        float s = 0.0f;
+        for (std::size_t t = 0; t < group; ++t) {
+          const std::size_t idx = j * k + g * group + t;
+          const int v = ((q[idx / 2] >> (idx % 2 == 0 ? 0 : 4)) & 0xF) - 8;
+          s += a[i * k + g * group + t] * static_cast<float>(v);
+        }
+        acc += s * scales[j * gpr + g];
+      }
+      c[i * n + j] = acc;
+    }
+}
+
 void softmax_rows(float* x, std::size_t rows, std::size_t cols) {
   for (std::size_t r = 0; r < rows; ++r) {
     float* row = x + r * cols;
