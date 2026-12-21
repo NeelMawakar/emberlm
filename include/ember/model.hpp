@@ -78,6 +78,18 @@ class Model {
   // The trace callback sees only the new rows.
   Tensor forward(std::span<const std::int32_t> ids, KVCache& cache, const Trace& trace = nullptr) const;
 
+  // One decode step for several independent sequences at once: item i feeds `token` as the next
+  // position of `*cache`. The projections and the output layer run as one matrix multiply over all
+  // rows, so the weights are read once per step instead of once per sequence; attention stays per
+  // sequence. Returns [items.size(), vocab], row i being what forward({token}, *cache) returns.
+  // Throws std::invalid_argument for no items, a null or repeated cache, a full cache, a cache made
+  // for another model or a bad token; nothing is changed in that case.
+  struct BatchItem {
+    KVCache* cache;
+    std::int32_t token;
+  };
+  Tensor forward_batch(std::span<const BatchItem> items) const;
+
  private:
   struct Weight {  // a float32 view of the file, or its quantized copy
     Tensor f;
