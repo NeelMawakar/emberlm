@@ -26,8 +26,8 @@ struct Summary { double median = 0, min = 0, max = 0; };
 Summary summarize(std::vector<double> samples);  // throws std::invalid_argument if empty
 
 // Runs every function `rounds` times in turn (f0 f1 f2 f0 f1 f2 ...), so slow drift on a shared machine hits all of them
-// alike. Each function returns one measurement (e.g. milliseconds per token).
-std::vector<Summary> interleaved(const std::vector<std::function<double()>>& fns, std::size_t rounds);
+// alike. `warmup` extra rounds run first and are discarded (page faults, thread start-up). Each function returns one measurement (e.g. milliseconds per token).
+std::vector<Summary> interleaved(const std::vector<std::function<double()>>& fns, std::size_t rounds, std::size_t warmup = 0);
 
 struct Report {
   std::string markdown;

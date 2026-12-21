@@ -73,7 +73,8 @@ int main(int argc, char** argv) {
 #endif
       << "\n- model: random weights, dim " << cfg.dims.dim << ", " << cfg.dims.layers << " layers, " << cfg.dims.heads << " heads, ffn " << cfg.dims.ffn << ", vocab " << cfg.dims.vocab
       << " (speed does not depend on weight values)\n- timing: " << cfg.rounds << " interleaved rounds per configuration; figures are medians with min to max in brackets. "
-         "On a shared VM, differences under about 20% are within noise.\n\n";
+         "On a shared VM, differences under about 20% are within noise. One unrecorded warm-up round runs first. "
+         "\"ms per token\" in the KV cache, quantization, speculative and batching sections includes prompt processing; only the threads section times decoding alone.\n\n";
     o << rep.markdown;
     if (!rep.ok()) o << "**" << rep.failed_checks.size() << " correctness check(s) failed.**\n";
     std::cout << o.str();

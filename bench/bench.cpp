@@ -7,6 +7,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <unistd.h>
 
 #include "ember/generate.hpp"
 #include "ember/kernels.hpp"
@@ -26,8 +27,10 @@ Summary summarize(std::vector<double> s) {
   return {n % 2 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2, s.front(), s.back()};
 }
 
-std::vector<Summary> interleaved(const std::vector<std::function<double()>>& fns, std::size_t rounds) {
+std::vector<Summary> interleaved(const std::vector<std::function<double()>>& fns, std::size_t rounds, std::size_t warmup) {
   if (rounds == 0) throw std::invalid_argument("rounds must be at least 1");
+  for (std::size_t r = 0; r < warmup; ++r)
+    for (const auto& f : fns) f();
   std::vector<std::vector<double>> samples(fns.size());
   for (std::size_t r = 0; r < rounds; ++r)
     for (std::size_t i = 0; i < fns.size(); ++i) samples[i].push_back(fns[i]());
@@ -62,7 +65,7 @@ struct Ctx {
     pending.str("");
   }
   ember::Model load(const Dims& d, unsigned seed, ember::QuantOptions q = {}) {
-    return write_and_load(make_file(d, make_weights(d, seed)), "bench" + std::to_string(tag++), q);
+    return write_and_load(make_file(d, make_weights(d, seed)), "bench" + std::to_string(::getpid()) + "_" + std::to_string(tag++), q);
   }
 };
 
@@ -94,7 +97,7 @@ Tokens greedy_cached(const ember::Model& m, const Tokens& prompt, std::size_t n)
 }
 
 void section_kernels(Ctx& c) {
-  c.md << "## Kernels: scalar against AVX2\n\n";
+  c.md << "## Kernels: scalar against AVX2\n\nOne weight matrix (about 2.8 MB) is reused many times, so it stays in cache: this measures arithmetic throughput, not the memory traffic of a real decode step.\n\n";
   if (!ember::kernels::avx2_supported()) { c.md << "This CPU or build has no AVX2+FMA; section skipped.\n\n"; return; }
   struct Shape { const char* what; std::size_t m, n, k; };
   const std::size_t d = c.cfg.dims.dim, f = c.cfg.dims.ffn;
@@ -112,7 +115,7 @@ void section_kernels(Ctx& c) {
       for (std::size_t r = 0; r < reps; ++r) fn(a.data(), b.data(), c1.data(), s.m, s.n, s.k);
       return flops * double(reps) / (ms_since(t0) * 1e6);  // GFLOP/s
     }; };
-    const auto r = interleaved({timed(ember::kernels::scalar::matmul_nt), timed(ember::kernels::avx2::matmul_nt)}, c.cfg.rounds);
+    const auto r = interleaved({timed(ember::kernels::scalar::matmul_nt), timed(ember::kernels::avx2::matmul_nt)}, c.cfg.rounds, 1);
     ember::kernels::scalar::matmul_nt(a.data(), b.data(), c1.data(), s.m, s.n, s.k);
     ember::kernels::avx2::matmul_nt(a.data(), b.data(), c2.data(), s.m, s.n, s.k);
     double worst = 0;
@@ -128,17 +131,18 @@ void section_kvcache(Ctx& c) {
   c.md << "## KV cache: cached against recomputing the whole sequence\n\n";
   const auto m = c.load(c.cfg.dims, 1);
   const std::size_t n = c.cfg.decode;
-  c.md << "Greedy decoding of " << n << " tokens after prompts of different lengths, one thread. Milliseconds per generated token, median (min to max) of "
+  c.md << "Greedy decoding of " << n << " tokens after prompts of different lengths, one thread. Milliseconds per generated token, including processing the prompt (prefill) in both columns, median (min to max) of "
        << c.cfg.rounds << " rounds.\n\n| prompt length | uncached | cached | speedup |\n|---|---|---|---|\n";
   ember::set_num_threads(1);
   for (std::size_t len : {c.cfg.prompt / 4, c.cfg.prompt}) {
     if (len == 0 || len + n > c.cfg.dims.max_seq) continue;
     const Tokens p = prompt_ids(len, c.cfg.dims.vocab);
     Tokens a, b;
+    bool same_all = true;
     const auto r = interleaved({[&] { auto t = Clock::now(); a = greedy_uncached(m, p, n); return ms_since(t) / double(n); },
-                                [&] { auto t = Clock::now(); b = greedy_cached(m, p, n); return ms_since(t) / double(n); }}, c.cfg.rounds);
+                                [&] { auto t = Clock::now(); b = greedy_cached(m, p, n); same_all = same_all && a == b; return ms_since(t) / double(n); }}, c.cfg.rounds, 1);
     c.md << "| " << len << " | " << range(r[0]) << " | " << range(r[1], "%.3f") << " | " << fmt("%.1f", r[0].median / r[1].median) << "x |\n";
-    c.check(a == b, "cached and uncached greedy tokens are identical (prompt " + std::to_string(len) + ")");
+    c.check(same_all, "cached and uncached greedy tokens are identical (prompt " + std::to_string(len) + ")");
   }
   c.md << "\n";
 }
@@ -154,7 +158,7 @@ void section_quant(Ctx& c) {
   std::vector<std::function<double()>> fns;
   for (std::size_t i = 0; i < 3; ++i)
     fns.push_back([&, i] { auto t = Clock::now(); out[i] = greedy_cached(models[i], p, c.cfg.decode); return ms_since(t) / double(c.cfg.decode); });
-  const auto r = interleaved(fns, c.cfg.rounds);
+  const auto r = interleaved(fns, c.cfg.rounds, 1);
   c.md << "Weights read per token, and decode time per token including a " << c.cfg.prompt << "-token prompt's prefill amortised over "
        << c.cfg.decode << " tokens (so it overstates decode alone). One thread. \"Agreement\" is the share of greedy tokens equal to the float32 model's on a *random* model, "
           "whose logits are near-ties, so it says little about real quality: perplexity on trained models is measured by `ember_eval` (see Quantization in the README).\n\n"
@@ -171,25 +175,27 @@ void section_quant(Ctx& c) {
 }
 
 void section_threads(Ctx& c) {
+  if (c.cfg.threads.empty() || c.cfg.threads[0] != 1) throw std::invalid_argument("the first thread count must be 1 (it is the baseline for the speedup column)");
   c.md << "## Threads: decode and prefill scaling\n\n";
   const auto m = c.load(c.cfg.dims, 1);
   const Tokens p = prompt_ids(c.cfg.prompt, c.cfg.dims.vocab);
   std::vector<std::function<double()>> dec, pre;
   std::vector<Tokens> out(c.cfg.threads.size());
+  bool out_changed = false;
   for (std::size_t i = 0; i < c.cfg.threads.size(); ++i) {
     const std::size_t th = c.cfg.threads[i];
-    dec.push_back([&, i, th] { ember::set_num_threads(th); ember::KVCache kv(m.config(), p.size() + c.cfg.decode); m.forward(p, kv);
-      Tokens o; std::int32_t t = p.back(); auto t0 = Clock::now();
+    dec.push_back([&, i, th] { ember::set_num_threads(th); ember::KVCache kv(m.config(), p.size() + c.cfg.decode); std::int32_t t = argmax_last(m.forward(p, kv), m.config().vocab);
+      Tokens o; auto t0 = Clock::now();
       for (std::size_t s = 0; s < c.cfg.decode; ++s) { t = argmax_last(m.forward(std::span<const std::int32_t>(&t, 1), kv), m.config().vocab); o.push_back(t); }
-      out[i] = o; return ms_since(t0) / double(c.cfg.decode); });
+      if (out[i].empty()) out[i] = o; else if (out[i] != o) out_changed = true; return ms_since(t0) / double(c.cfg.decode); });
     pre.push_back([&, th] { ember::set_num_threads(th); ember::KVCache kv(m.config(), p.size()); auto t0 = Clock::now(); m.forward(p, kv); return ms_since(t0); });
   }
-  const auto d = interleaved(dec, c.cfg.rounds), f = interleaved(pre, c.cfg.rounds);
+  const auto d = interleaved(dec, c.cfg.rounds, 1), f = interleaved(pre, c.cfg.rounds, 1);
   ember::set_num_threads(1);
   c.md << "Float32 weights. This machine reports " << ember::hardware_threads() << " hardware threads.\n\n| threads | decode ms per token | decode speedup | prefill ms (" << c.cfg.prompt << " tokens) | prefill speedup |\n|---|---|---|---|---|\n";
   for (std::size_t i = 0; i < c.cfg.threads.size(); ++i)
     c.md << "| " << c.cfg.threads[i] << " | " << range(d[i], "%.3f") << " | " << fmt("%.2f", d[0].median / d[i].median) << "x | " << range(f[i], "%.1f") << " | " << fmt("%.2f", f[0].median / f[i].median) << "x |\n";
-  bool same = true;
+  bool same = !out_changed;
   for (const auto& o : out) same = same && o == out[0];
   c.check(same, "greedy tokens are identical for every thread count");
   c.md << "\n";
@@ -209,7 +215,7 @@ void section_speculative(Ctx& c) {
     if (name.rfind("layers.", 0) != 0 || std::stoul(name.substr(7)) < dd.layers) wd.w[name] = v;
   struct Draft { std::string name; ember::Model m; };
   std::vector<Draft> drafts;
-  drafts.push_back({"first " + std::to_string(dd.layers) + " layers of the target", write_and_load(make_file(dd, wd), "benchd" + std::to_string(c.tag++))});
+  drafts.push_back({"first " + std::to_string(dd.layers) + " layers of the target", write_and_load(make_file(dd, wd), "benchd" + std::to_string(::getpid()) + "_" + std::to_string(c.tag++))});
   drafts.push_back({"4-bit copy of the target", c.load(c.cfg.dims, 1, {4, 32})});
   drafts.push_back({"unrelated random model, " + std::to_string(dd.layers) + " layers", c.load(dd, 99)});
   const Tokens p = prompt_ids(c.cfg.prompt, c.cfg.dims.vocab);
@@ -232,7 +238,7 @@ void section_speculative(Ctx& c) {
         rows[idx].per_round = st.rounds ? double(got.size()) / double(st.rounds) : 0;
         return ms; });
     }
-  const auto r = interleaved(fns, c.cfg.rounds);
+  const auto r = interleaved(fns, c.cfg.rounds, 1);
   c.md << "Target: the benchmark model. " << n << " greedy tokens after a " << c.cfg.prompt << "-token prompt, one thread, ms per token (median, min to max). "
           "The target's weights are random, so no draft can have learned them: the first-layers draft agrees only as far as a truncated random network resembles the full one. "
           "Real acceptance rates need trained models (see Speculative decoding in the README).\n\n"
@@ -278,7 +284,7 @@ void section_batching(Ctx& c) {
       mean_batch[j] = st.steps ? double(st.decode_rows) / double(st.steps) : 0;
       bool ok = true; for (std::size_t i = 0; i < R; ++i) ok = ok && got[i] == solo[i];
       same[j] = same[j] && ok; return double(st.tokens) / s; });
-  const auto r = interleaved(fns, c.cfg.rounds);
+  const auto r = interleaved(fns, c.cfg.rounds, 1);
   c.md << R << " requests submitted at once, each a " << np << "-token prompt and " << nn << " greedy tokens, one thread. Throughput is generated tokens per second over the whole run (median, min to max); "
           "\"mean batch\" is the average number of sequences decoded per scheduler step.\n\n| serving | tokens/s | speedup | mean batch |\n|---|---|---|---|\n| one request after another (`generate`) | " << range(r[0], "%.0f") << " | 1.00x | 1 |\n";
   for (std::size_t j = 0; j < c.cfg.batch_sizes.size(); ++j) {
@@ -291,6 +297,7 @@ void section_batching(Ctx& c) {
 }  // namespace
 
 Report run(const Config& cfg, const std::vector<std::string>& sections) {
+  struct Restore { std::size_t n = ember::num_threads(); ~Restore() { ember::set_num_threads(n); } } restore;
   Ctx c{cfg, {}, {}, {}, 0};
   const std::map<std::string, void (*)(Ctx&)> table = {{"kernels", section_kernels}, {"kvcache", section_kvcache}, {"quant", section_quant},
                                                       {"threads", section_threads}, {"speculative", section_speculative}, {"batching", section_batching}};
@@ -299,7 +306,6 @@ Report run(const Config& cfg, const std::vector<std::string>& sections) {
     if (it == table.end()) throw std::invalid_argument("unknown section " + s);
   }
   for (const auto& s : sections) { table.at(s)(c); c.flush(); }
-  ember::set_num_threads(1);
   c.rep.markdown = c.md.str();
   return c.rep;
 }

@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <stdexcept>
 
+#include "ember/threads.hpp"
+
 #include "../bench/bench.hpp"
 
 TEST_CASE("summarize gives the median, min and max") {
@@ -47,4 +49,15 @@ TEST_CASE("run rejects an unknown section before doing any work, and oversized r
   REQUIRE_THROWS_AS(bench::run(cfg, {"kvcache", "nonsense"}), std::invalid_argument);
   cfg.request_prompt = 10; cfg.request_new = 10;
   REQUIRE_THROWS_AS(bench::run(cfg, {"batching"}), std::invalid_argument);
+}
+
+TEST_CASE("the thread table needs a one-thread baseline, and run restores the thread count") {
+  bench::Config cfg;
+  cfg.rounds = 1; cfg.threads = {2, 4};
+  REQUIRE_THROWS_AS(bench::run(cfg, {"threads"}), std::invalid_argument);
+  ember::set_num_threads(2);
+  cfg.threads = {1, 2}; cfg.dims.max_seq = 32; cfg.prompt = 4; cfg.decode = 3;
+  bench::run(cfg, {"threads"});
+  REQUIRE(ember::num_threads() == 2);
+  ember::set_num_threads(1);
 }
