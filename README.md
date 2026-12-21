@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) is done; benchmarks are next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete** (a fresh-clone check of this README is recorded in the pull request). [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -230,6 +230,41 @@ size of model, so it agrees with the small model only about half the time. And o
 k+1 positions costs close to k+1 single steps, whereas speculative decoding pays off when a single step is dominated by reading weights, which verification then shares.
 So the technique's premise (a pass over several positions costs little more than a pass over one) does not hold for this model on this machine. A larger target, a better-matched draft, or a memory-bound
 setting could change that; none was measured. Timing on this VM varies by 10 to 20% between runs.
+
+## Benchmarks
+
+One command measures each technique and writes a Markdown report with the command, date, CPU, compiler and build type at the top:
+
+```
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+./build/ember_bench --out bench/results/my-run.md          # about 5 minutes on 4 vCPUs; --sections kvcache,quant,... runs some; --rounds N sets repeats
+```
+
+Sections: scalar against AVX2 matmul (GFLOP/s), cached against uncached decoding, 8-bit and 4-bit weights, thread scaling, speculative decoding
+(three drafts, three values of k), and continuous batching against one request after another. Configurations are interleaved within each
+round (A B C, A B C, ...) so that drift on a shared machine hits all of them, and every figure is the median of the rounds with the min to max range beside it.
+**Every section also checks correctness and the command exits with status 1 if a check fails:** AVX2 and scalar results agree, cached and uncached tokens are identical,
+tokens are identical for every thread count, speculative output equals plain greedy output, and the scheduler's output for each request equals running it alone.
+`tests/test_bench.cpp` runs every section on a tiny model in the normal test suite.
+
+The model is randomly initialised (speed does not depend on weight values), so the speed figures are valid, but **acceptance rates and quantization quality are not measured here**:
+a random model has no structure for a draft to learn and its logits are near-ties. Those come from the trained reference models (`ember_spec`, `ember_eval`, sections above).
+The full output of the run quoted below is committed as [bench/results/2026-12-21-4vcpu.md](bench/results/2026-12-21-4vcpu.md).
+
+Run on 2026-12-21 with `./build/ember_bench --rounds 7` (Intel Xeon @ 2.10 GHz cloud VM, 4 vCPUs, shared host, GCC 13.3, Release build; model dim 512, 6 layers, 8 heads, ffn 1376, vocab 4096, 84 MB of float32 weights):
+
+| technique | result | what to take from it |
+|---|---|---|
+| AVX2 kernels | matmul 5.3x (decode shape) and 5.2x (prefill shape) faster than scalar: 16.7 against 3.2 GFLOP/s | holds across rounds (ranges do not overlap) |
+| KV cache | 16.5x (16-token prompt) and 19.8x (64-token prompt) faster per generated token | the gain grows with length, as expected: uncached cost grows with the whole sequence |
+| 8-bit weights | 0.35x the bytes; decode 1.06x (ranges overlap, so **no measurable speed difference**) | memory win, not a speed win here |
+| 4-bit weights | 0.24x the bytes; decode **0.77x** (slower) | converting 4-bit integers costs more than the saved memory traffic on this CPU with a model this small |
+| 4 threads | decode 4.11x, prefill 3.19x over one thread | decode speedup above 4x is noise (single-thread range is wide: 3.8 to 6.1 ms); the earlier scaling table in this README measured 3.06x |
+| speculative decoding | **slower in every configuration: 0.31x to 0.67x** | on random weights acceptance is 0 to 0.2, so the draft only adds cost; this section only shows the overhead. The trained-model result is in the speculative section above, also a slowdown |
+| continuous batching | 1.28x (max batch 4) and 1.40x (max batch 8) throughput over serving requests one after another | one scheduler step does one matrix multiply for all sequences, so weights are read once per step instead of once per sequence; max batch 1 matches sequential (1.01x) |
+
+The quantization and speculative rows are unfavourable on this machine and are reported as measured. Timing on this VM moved by 10 to 20% between repeated runs earlier in the project, so treat differences under that as unproven.
+Not measured: any larger model, memory-bound regimes, other CPUs, the HTTP server end to end.
 
 ## Reference models
 
