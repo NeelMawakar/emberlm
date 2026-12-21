@@ -206,4 +206,88 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
   return logits;
 }
 
+Tensor Model::forward_batch(std::span<const BatchItem> items) const {
+  const Config& g = cfg_;
+  const std::size_t B = items.size(), D = g.dim, H = g.n_heads, hd = g.head_dim(), half = hd / 2;
+  if (B == 0) throw std::invalid_argument("forward_batch needs at least one item");
+  for (std::size_t i = 0; i < B; ++i) {
+    const BatchItem& it = items[i];
+    if (!it.cache) throw std::invalid_argument("null cache");
+    const Config& c = it.cache->cfg_;
+    if (c.dim != g.dim || c.n_layers != g.n_layers || c.n_heads != g.n_heads || c.max_seq != g.max_seq)
+      throw std::invalid_argument("cache was made for a different model");
+    if (it.cache->len_ >= it.cache->cap_) throw std::invalid_argument("cache is full");
+    if (it.token < 0 || static_cast<std::size_t>(it.token) >= g.vocab) throw std::invalid_argument("token id out of range");
+    for (std::size_t j = 0; j < i; ++j)
+      if (items[j].cache == it.cache) throw std::invalid_argument("the same cache appears twice");
+  }
+
+  Tensor x({B, D}), h({B, D}), q({B, D}), k({B, D}), v({B, D}), att({B, D}), proj({B, D});
+  Tensor gate({B, g.ffn}), up({B, g.ffn}), down({B, D});
+  for (std::size_t b = 0; b < B; ++b)
+    std::memcpy(x.data() + b * D, tok_emb_.data() + static_cast<std::size_t>(items[b].token) * D, D * sizeof(float));
+
+  const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+  for (std::size_t li = 0; li < layers_.size(); ++li) {
+    const Layer& L = layers_[li];
+    kernels::rmsnorm_rows(x.data(), L.attn_norm.data(), h.data(), B, D, g.norm_eps);
+    L.wq.apply(h.data(), q.data(), B, D, D);
+    L.wk.apply(h.data(), k.data(), B, D, D);
+    L.wv.apply(h.data(), v.data(), B, D, D);
+    for (std::size_t b = 0; b < B; ++b) {  // rotary embedding at each sequence's own position
+      const std::size_t pos = items[b].cache->len_;
+      for (std::size_t hh = 0; hh < H; ++hh)
+        for (float* a : {q.data(), k.data()}) {
+          float* p = a + b * D + hh * hd;
+          for (std::size_t i = 0; i < half; ++i) {
+            const float c = rope_cos_[pos * half + i], s = rope_sin_[pos * half + i];
+            const float x1 = p[2 * i], x2 = p[2 * i + 1];
+            p[2 * i] = x1 * c - x2 * s;
+            p[2 * i + 1] = x1 * s + x2 * c;
+          }
+        }
+      KVCache& kv = *items[b].cache;
+      const std::size_t cap = kv.cap_;
+      for (std::size_t hh = 0; hh < H; ++hh) {
+        std::memcpy(&kv.k_[((li * H + hh) * cap + pos) * hd], k.data() + b * D + hh * hd, hd * sizeof(float));
+        std::memcpy(&kv.v_[((li * H + hh) * cap + pos) * hd], v.data() + b * D + hh * hd, hd * sizeof(float));
+      }
+    }
+    parallel_for(H * B, 1, [&](std::size_t lo, std::size_t hi) {
+      std::vector<float> scores;
+      for (std::size_t idx = lo; idx < hi; ++idx) {
+        const std::size_t hh = idx / B, b = idx % B;
+        const KVCache& kv = *items[b].cache;
+        const std::size_t cap = kv.cap_, n = kv.len_ + 1;
+        const float* kc = &kv.k_[(li * H + hh) * cap * hd];
+        const float* vc = &kv.v_[(li * H + hh) * cap * hd];
+        scores.resize(n);
+        kernels::matmul_nt(q.data() + b * D + hh * hd, kc, scores.data(), 1, n, hd);
+        for (std::size_t j = 0; j < n; ++j) scores[j] *= scale;
+        kernels::softmax_rows(scores.data(), 1, n);
+        float* out = att.data() + b * D + hh * hd;
+        std::fill(out, out + hd, 0.0f);
+        for (std::size_t j = 0; j < n; ++j) {
+          const float p = scores[j];
+          const float* vr = vc + j * hd;
+          for (std::size_t d = 0; d < hd; ++d) out[d] += p * vr[d];
+        }
+      }
+    });
+    L.wo.apply(att.data(), proj.data(), B, D, D);
+    for (std::size_t i = 0; i < B * D; ++i) x.data()[i] += proj.data()[i];
+    kernels::rmsnorm_rows(x.data(), L.ffn_norm.data(), h.data(), B, D, g.norm_eps);
+    L.w_gate.apply(h.data(), gate.data(), B, g.ffn, D);
+    L.w_up.apply(h.data(), up.data(), B, g.ffn, D);
+    kernels::swiglu(gate.data(), up.data(), gate.data(), B * g.ffn);
+    L.w_down.apply(gate.data(), down.data(), B, D, g.ffn);
+    for (std::size_t i = 0; i < B * D; ++i) x.data()[i] += down.data()[i];
+  }
+  kernels::rmsnorm_rows(x.data(), final_norm_.data(), h.data(), B, D, g.norm_eps);
+  Tensor logits({B, g.vocab});
+  kernels::matmul_nt(h.data(), tok_emb_.data(), logits.data(), B, g.vocab, D);
+  for (const BatchItem& it : items) ++it.cache->len_;  // commit only after everything succeeded
+  return logits;
+}
+
 }  // namespace ember

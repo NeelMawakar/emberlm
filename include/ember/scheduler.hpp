@@ -1,0 +1,116 @@
+#pragma once
+// Continuous batching: many generation requests share one model. Instead of running a batch to the
+// end before starting the next (static batching), the set of running sequences is revisited at every
+// step: finished or cancelled requests leave at once and waiting ones join, so a short request never
+// waits for a long one and the batch stays full.
+//
+// Idea: Yu et al., "Orca: A Distributed Serving System for Transformer-Based Generative Models"
+// (OSDI 2022), iteration-level scheduling. Each step runs one decode position for every running
+// sequence through Model::forward_batch, so the weights are read once per step for all of them.
+//
+// The scheduler does no I/O and starts no threads; the caller drives it with step(). It is not
+// thread safe (the HTTP server puts one engine thread and a mutex around it).
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+#include "ember/model.hpp"
+#include "ember/sampler.hpp"
+
+namespace ember {
+
+using RequestId = std::uint64_t;
+
+struct SchedulerConfig {
+  std::size_t max_batch = 8;             // sequences decoded together in one step
+  std::size_t kv_budget_bytes = 64u << 20;  // total KV cache memory for running sequences
+  std::size_t max_queue = 64;            // waiting requests; submit() throws QueueFull beyond this
+};
+
+struct Request {
+  std::vector<std::int32_t> prompt;
+  std::size_t max_new = 16;
+  SamplerConfig sampling;
+};
+
+enum class FinishReason {
+  None,         // not finished: this event carries a token
+  Length,       // produced max_new tokens
+  ContextFull,  // reached the model's max_seq before max_new
+  Cancelled,
+};
+
+// One token for one request (reason None), or its end (reason != None, token -1).
+struct Event {
+  RequestId id = 0;
+  std::int32_t token = -1;
+  FinishReason reason = FinishReason::None;
+};
+
+struct QueueFull : std::runtime_error {
+  QueueFull() : std::runtime_error("request queue is full") {}
+};
+struct TooLarge : std::invalid_argument {  // the request alone needs more KV memory than the whole budget
+  TooLarge() : std::invalid_argument("request needs more KV cache memory than the configured budget") {}
+};
+
+struct SchedulerStats {
+  std::uint64_t steps = 0;           // calls to step() that did work
+  std::uint64_t decode_rows = 0;     // sum over steps of the decode batch size
+  std::uint64_t tokens = 0;          // tokens produced
+  std::size_t kv_bytes_in_use = 0;
+  std::size_t peak_kv_bytes = 0;
+  std::size_t running = 0, waiting = 0;
+};
+
+class Scheduler {
+ public:
+  // Throws std::invalid_argument if max_batch is 0 or the budget is too small for any request.
+  Scheduler(const Model& model, SchedulerConfig cfg);
+
+  // Throws std::invalid_argument for an empty prompt, a prompt longer than max_seq, a token out of
+  // range, max_new == 0 or a bad sampler config; TooLarge; QueueFull.
+  RequestId submit(Request r);
+
+  // Frees the request's memory now and reports a Cancelled event from the next step().
+  // Returns false if the id is unknown or already finished.
+  bool cancel(RequestId id);
+
+  // Runs one iteration: admits waiting requests (at most one prefill per step, so a long prompt
+  // cannot stall everyone's decoding for long), decodes one token for every running sequence, and
+  // appends the resulting events to `out`. Returns false when there was nothing to do.
+  bool step(std::vector<Event>& out);
+
+  bool idle() const { return running_.empty() && waiting_.empty() && pending_.empty(); }
+  SchedulerStats stats() const;
+
+  // KV bytes a request with this prompt length and max_new reserves while it runs.
+  std::size_t kv_bytes_for(std::size_t prompt_len, std::size_t max_new) const;
+
+ private:
+  struct Seq {
+    RequestId id;
+    Request req;
+    std::unique_ptr<KVCache> cache;
+    Sampler sampler;
+    std::size_t produced = 0, reserved = 0;
+    std::int32_t last = -1;  // the token to feed next
+    Seq(RequestId i, Request r) : id(i), req(std::move(r)), sampler(req.sampling) {}
+  };
+  const Model& model_;
+  SchedulerConfig cfg_;
+  RequestId next_id_ = 1;
+  std::deque<std::unique_ptr<Seq>> waiting_;
+  std::vector<std::unique_ptr<Seq>> running_;
+  std::vector<Event> pending_;  // cancellation events waiting for the next step
+  std::uint64_t steps_ = 0, rows_ = 0, tokens_ = 0;
+  std::size_t in_use_ = 0, peak_ = 0;
+
+  // Records the sampled token; returns true if the sequence is finished (reason set in `out`).
+  bool emit(Seq& s, std::int32_t tok, std::vector<Event>& out);
+};
+
+}  // namespace ember

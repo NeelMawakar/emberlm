@@ -69,6 +69,15 @@ EMBER_REQUIRE_REFERENCE=1 ./build/ember_tests       # fail instead of skipping
 CI builds barely-trained reference models (`--steps-scale 0.05`) and requires the match, since agreement does not
 depend on model quality.
 
+## Continuous batching
+
+`Model::forward_batch` decodes one token for each of several sequences with one matrix multiply per weight, and
+`ember::Scheduler` (`include/ember/scheduler.hpp`) uses it to serve many requests at once: every step it decodes all running
+requests, lets finished or cancelled ones leave and admits waiting ones (one prefill per step) while keeping total KV cache
+memory under a configured budget. It does no I/O; the HTTP server on top of it is the next change. Tests check that batched
+output equals running each request alone token for token (greedy and seeded sampling, any batch size), that cancelling frees memory
+at once, and that the memory budget is never exceeded. No speed figures yet: the benchmark item will measure them. Trade-offs are in docs/DECISIONS.md.
+
 ## Threads
 
 `include/ember/threads.hpp` has a small thread pool and one primitive, `parallel_for(n, align, fn)`. The default is one
