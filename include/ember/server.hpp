@@ -11,7 +11,7 @@
 //   GET  /health        -> {"ok":true}
 //   GET  /stats         -> scheduler counters as JSON
 //
-// POSIX sockets only (Linux, macOS). No TLS, no authentication: bind to localhost or put a proxy in front.
+// POSIX sockets, built and tested on Linux only (MSG_NOSIGNAL and shutdown() waking accept() are Linux behaviour). No TLS, no authentication: bind to localhost or put a proxy in front.
 
 #include <atomic>
 #include <condition_variable>
@@ -36,7 +36,8 @@ struct ServerConfig {
   std::size_t max_body_bytes = 64 * 1024;
   std::size_t max_tokens_limit = 1024;  // upper bound on a request's max_tokens
   int step_delay_ms = 0;  // sleep after every engine step: slows generation down for tests and demos
-  int read_timeout_ms = 5000;           // a client that stalls while sending its request is dropped
+  int read_timeout_ms = 5000;           // the whole request must arrive within this, or the client is dropped (408)
+  int write_timeout_ms = 5000;          // a client that stops reading for this long is treated as gone
 };
 
 class Server {

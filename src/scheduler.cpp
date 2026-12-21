@@ -99,7 +99,13 @@ bool Scheduler::step(std::vector<Event>& out) {
       peak_ = std::max(peak_, in_use_);
       const std::size_t cap = std::min(model_.config().max_seq, s->req.prompt.size() + s->req.max_new - 1);
       s->cache = std::make_unique<KVCache>(model_.config(), cap);
-      const Tensor logits = model_.forward(s->req.prompt, *s->cache);  // prefill
+      Tensor logits;
+      try {
+        logits = model_.forward(s->req.prompt, *s->cache);  // prefill
+      } catch (...) {
+        in_use_ -= need;  // do not leak the reservation of a request that cannot start
+        throw;
+      }
       const std::size_t V = model_.config().vocab;
       const std::int32_t tok = s->sampler.sample({logits.data() + (logits.dim(0) - 1) * V, V});
       ++steps_;

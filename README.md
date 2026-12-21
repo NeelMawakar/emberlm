@@ -81,7 +81,7 @@ at once, and that the memory budget is never exceeded. No speed figures yet: the
 ## Server
 
 `ember_server MODEL.emb TOKENIZER.bin [--port 8080] [--batch 8] [--kv-mb 64] [--queue 64] [--bits 0|8|4] [--threads N]` serves the
-scheduler over HTTP/1.1 (POSIX sockets, no dependencies, plain HTTP only: bind to localhost or put a proxy in front, there is no authentication).
+scheduler over HTTP/1.1 (POSIX sockets, tested on Linux only, no dependencies, plain HTTP only: bind to localhost or put a proxy in front, there is no authentication).
 One engine thread runs the scheduler; each connection has a thread that forwards its tokens as server-sent events.
 
 ```
@@ -95,7 +95,7 @@ curl localhost:8080/health
 - **Cancellation:** a client that disconnects has its request cancelled when the next write fails, and its KV memory is freed.
   A request still waiting in the queue is only noticed when it starts. Finish reasons: `length`, `context_full`, `cancelled`.
 - **Limits:** `--kv-mb` bounds total KV cache memory (a request is admitted only if its worst case fits); `--queue` bounds waiting requests (429 beyond it);
-  a request that could never fit gets 413; more than 32 open connections get 503; bodies over 64 KB get 413; a client that stalls while sending is dropped after 5 s (408);
+  a request that could never fit gets 413; more than 32 open connections get 503; bodies over 64 KB get 413; a request that has not fully arrived within 5 s is dropped (408), and a client that stops reading for 5 s is treated as disconnected;
   `max_tokens` is capped at 1024. Only the fields `prompt`, `max_tokens`, `temperature`, `top_p`, `seed` are accepted; anything else is a 400.
 - **Tested** (`tests/test_server.cpp`, real sockets on an ephemeral port): streamed tokens equal `generate()` for the same seed, four concurrent
   requests are batched and each still matches its solo run, disconnect frees memory, queue-full and over-budget statuses, malformed HTTP and JSON,

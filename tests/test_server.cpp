@@ -127,6 +127,22 @@ TEST_CASE("health, stats and error statuses") {
   CHECK(f.server->stats().running == 0);
 }
 
+TEST_CASE("a client that trickles bytes is cut off by the overall deadline") {
+  ServerConfig cfg;
+  cfg.read_timeout_ms = 300;
+  Fixture f(cfg);
+  const int fd = connect_to(f.port());
+  const std::string req = "GET /health HTTP/1.1\r\nX: y";
+  const auto t0 = std::chrono::steady_clock::now();
+  for (char ch : req) {  // one byte every 60 ms: each read is quick, the whole takes longer than 300 ms
+    ::send(fd, &ch, 1, MSG_NOSIGNAL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  }
+  CHECK(status_of(read_all(fd)) == 408);
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+  ::close(fd);
+}
+
 TEST_CASE("oversize body is rejected and a stalled client times out") {
   ServerConfig cfg;
   cfg.max_body_bytes = 100;
@@ -181,14 +197,16 @@ TEST_CASE("concurrent requests are batched and each matches its solo run") {
 }
 
 TEST_CASE("a client that disconnects mid-stream is cancelled and its memory is freed") {
-  Fixture f;
+  ServerConfig cfg;
+  cfg.step_delay_ms = 10;  // 60 tokens would take 0.6 s: the client leaves long before
+  Fixture f(cfg);
   const int fd = connect_to(f.port());
   send_raw(fd, post("{\"prompt\":\"abc\",\"max_tokens\":1000}"));
   char buf[64];
   REQUIRE(::recv(fd, buf, sizeof buf, 0) > 0);  // streaming has started
   ::close(fd);
   CHECK(wait_until([&] { auto s = f.server->stats(); return s.running == 0 && s.kv_bytes_in_use == 0; }));
-  CHECK(f.server->stats().tokens < 1000);
+  CHECK(f.server->stats().tokens < 40);
   // the server still works afterwards
   CHECK(status_of(request(f.port(), post("{\"prompt\":\"hi\",\"max_tokens\":2}"))) == 200);
 }
@@ -229,24 +247,24 @@ TEST_CASE("too many connections get 503 and stop() is clean with requests in fli
   Fixture f(cfg);
   const int a = connect_to(f.port()), b = connect_to(f.port());  // idle connections hold two threads
   CHECK(wait_until([&] { return status_of(request(f.port(), "GET /health HTTP/1.1\r\n\r\n")) == 503; }));
-  const int d = connect_to(f.port());
-  (void)d;
-  f.server->stop();  // must return although a, b and a running stream exist
+  f.server->stop();  // must return although a and b are open
   f.server->stop();  // idempotent
   ::close(a);
   ::close(b);
-  ::close(d);
 }
 
 TEST_CASE("stop() cancels a running stream") {
-  Fixture f;
+  ServerConfig cfg;
+  cfg.step_delay_ms = 20;
+  Fixture f(cfg);
   const int fd = connect_to(f.port());
   send_raw(fd, post("{\"prompt\":\"abc\",\"max_tokens\":1000}"));
   char buf[64];
   REQUIRE(::recv(fd, buf, sizeof buf, 0) > 0);
   f.server->stop();
   ::close(fd);
-  SUCCEED();
+  CHECK(f.server->stats().running == 0);
+  CHECK(f.server->stats().kv_bytes_in_use == 0);
 }
 
 TEST_CASE("vocabulary mismatch is rejected and a port in use is reported") {

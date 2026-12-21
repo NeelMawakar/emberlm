@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/time.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <optional>
+#include <system_error>
 #include <variant>
 
 namespace ember {
@@ -209,14 +211,18 @@ struct HttpRequest {
 };
 struct HttpFail { int code; std::string msg; };
 
-// Reads one request. Waits at most `timeout_ms` for each chunk of bytes.
+// Reads one request; all of it must arrive within cfg.read_timeout_ms.
 HttpRequest read_request(int fd, const ServerConfig& cfg) {
   std::string buf;
   std::size_t head_end = std::string::npos;
-  const auto wait = [&] {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg.read_timeout_ms);
+  const auto wait = [&] {  // one deadline for the whole request, so trickling bytes cannot hold a connection
     pollfd p{fd, POLLIN, 0};
     int r;
-    do r = ::poll(&p, 1, cfg.read_timeout_ms); while (r < 0 && errno == EINTR);
+    do {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+      r = ::poll(&p, 1, left < 0 ? 0 : static_cast<int>(left));
+    } while (r < 0 && errno == EINTR);
     if (r == 0) throw HttpFail{408, "timed out waiting for the request"};
     if (r < 0) throw HttpFail{400, "socket error"};
   };
@@ -386,6 +392,10 @@ void Server::accept_loop() {
     if (fd < 0) {
       if (stopping_) break;
       if (errno == EINTR || errno == ECONNABORTED) continue;
+      if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {  // transient: back off and keep serving
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        continue;
+      }
       break;
     }
     std::lock_guard<std::mutex> g(conns_mu_);
@@ -400,7 +410,13 @@ void Server::accept_loop() {
     c->fd = fd;
     Conn* raw = c.get();
     conns_.push_back(std::move(c));
-    raw->t = std::thread([this, raw] { handle(*raw); });
+    try {
+      raw->t = std::thread([this, raw] { handle(*raw); });
+    } catch (const std::system_error&) {  // cannot start a thread: refuse this client, keep the server
+      reply_error(fd, 503, "server cannot start another thread");
+      ::close(fd);
+      conns_.pop_back();
+    }
   }
 }
 
@@ -410,7 +426,21 @@ void Server::engine_loop() {
   while (!stopping_) {
     if (sched_.idle()) { work_cv_.wait(lk, [&] { return stopping_ || !sched_.idle(); }); continue; }
     ev.clear();
-    sched_.step(ev);  // holds the lock: submit and cancel wait for at most one step
+    try {
+      sched_.step(ev);  // holds the lock: submit and cancel wait for at most one step
+    } catch (const std::exception&) {
+      // Something threw inside the model (for example out of memory). Fail every request cleanly
+      // instead of terminating the process: free their memory and tell each connection it was cancelled.
+      for (auto& [id, ch] : channels_) {
+        sched_.cancel(id);
+        { std::lock_guard<std::mutex> g(ch->m); ch->q.push_back({id, -1, FinishReason::Cancelled}); }
+        ch->cv.notify_one();
+      }
+      channels_.clear();
+      ev.clear();
+      while (sched_.step(ev)) ev.clear();  // flush the cancellation events
+      continue;
+    }
     for (const Event& e : ev) {
       auto it = channels_.find(e.id);
       if (it == channels_.end()) continue;
@@ -440,6 +470,8 @@ void Server::handle(Conn& c) {
     }
   } finish{c, *this};
   try {
+    timeval tv{cfg_.write_timeout_ms / 1000, (cfg_.write_timeout_ms % 1000) * 1000};  // a client that stops reading fails the write
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     const HttpRequest req = read_request(fd, cfg_);
     if (req.path == "/health") {
       if (req.method != "GET") return reply_error(fd, 405, "use GET");
@@ -504,7 +536,12 @@ void Server::handle(Conn& c) {
       {
         std::unique_lock<std::mutex> lk(chan->m);
         chan->cv.wait(lk, [&] { return !chan->q.empty() || stopping_; });
-        if (chan->q.empty()) return;  // shutting down
+        if (chan->q.empty()) {  // shutting down: free this request's memory
+          lk.unlock();
+          std::lock_guard<std::mutex> g(mu_);
+          sched_.cancel(id);
+          return;
+        }
         e = chan->q.front();
         chan->q.pop_front();
       }
