@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server is next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) is done; benchmarks are next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -77,6 +77,30 @@ requests, lets finished or cancelled ones leave and admits waiting ones (one pre
 memory under a configured budget. It does no I/O; the HTTP server on top of it is the next change. Tests check that batched
 output equals running each request alone token for token (greedy and seeded sampling, any batch size), that cancelling frees memory
 at once, and that the memory budget is never exceeded. No speed figures yet: the benchmark item will measure them. Trade-offs are in docs/DECISIONS.md.
+
+## Server
+
+`ember_server MODEL.emb TOKENIZER.bin [--port 8080] [--batch 8] [--kv-mb 64] [--queue 64] [--bits 0|8|4] [--threads N]` serves the
+scheduler over HTTP/1.1 (POSIX sockets, no dependencies, plain HTTP only: bind to localhost or put a proxy in front, there is no authentication).
+One engine thread runs the scheduler; each connection has a thread that forwards its tokens as server-sent events.
+
+```
+curl -N -d '{"prompt": "ROMEO:", "max_tokens": 40, "temperature": 0.8, "top_p": 0.9, "seed": 1}' localhost:8080/v1/generate
+# data: {"token":32,"text":" "}   ... one line per token ... then   data: {"done":true,"reason":"length"}
+curl localhost:8080/stats        # steps, tokens, decode_rows (sum of batch sizes), kv_bytes_in_use, running, waiting
+curl localhost:8080/health
+```
+
+- **Streaming:** chunked `text/event-stream`. Text never splits a UTF-8 character: bytes of an unfinished character are held back until the next token.
+- **Cancellation:** a client that disconnects has its request cancelled when the next write fails, and its KV memory is freed.
+  A request still waiting in the queue is only noticed when it starts. Finish reasons: `length`, `context_full`, `cancelled`.
+- **Limits:** `--kv-mb` bounds total KV cache memory (a request is admitted only if its worst case fits); `--queue` bounds waiting requests (429 beyond it);
+  a request that could never fit gets 413; more than 32 open connections get 503; bodies over 64 KB get 413; a client that stalls while sending is dropped after 5 s (408);
+  `max_tokens` is capped at 1024. Only the fields `prompt`, `max_tokens`, `temperature`, `top_p`, `seed` are accepted; anything else is a 400.
+- **Tested** (`tests/test_server.cpp`, real sockets on an ephemeral port): streamed tokens equal `generate()` for the same seed, four concurrent
+  requests are batched and each still matches its solo run, disconnect frees memory, queue-full and over-budget statuses, malformed HTTP and JSON,
+  slow clients, connection limit, shutdown with streams in flight. The suite passes in release, AddressSanitizer+UBSan and ThreadSanitizer builds.
+  I have **not** run the server on the trained reference models (PyTorch could not be installed in this environment), so no end-to-end timing is given; benchmarks are a later roadmap item.
 
 ## Threads
 
