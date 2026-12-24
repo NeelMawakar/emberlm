@@ -22,7 +22,7 @@ weights file -> memory map -> tensor kernels (scalar, AVX2) -> transformer -> KV
 - **Continuous batching:** requests join and leave the running batch at every step.
 - **Verification:** each layer's output is compared with a PyTorch reference.
 
-Small models trained by a script in this repository make every test and benchmark reproducible without a large download. Openly licensed GPT-2 weights are supported too.
+Small models trained by a script in this repository make every test and benchmark reproducible without a large download. GPT-2 support is planned; see [ROADMAP.md](ROADMAP.md).
 
 Stack: C++20, CMake, Catch2, AVX2. Python and PyTorch are used only for training the test models and checking results.
 
