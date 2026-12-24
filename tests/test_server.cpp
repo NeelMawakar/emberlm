@@ -176,6 +176,9 @@ TEST_CASE("streamed tokens equal generate() and the stream is well formed") {
 TEST_CASE("concurrent requests are batched and each matches its solo run") {
   ServerConfig cfg;
   cfg.sched.max_batch = 4;
+  // Slow each step so the four requests overlap even when threads start late
+  // (under AddressSanitizer on a busy runner they otherwise ran one after another).
+  cfg.step_delay_ms = 10;
   Fixture f(cfg);
   constexpr int N = 4;
   std::vector<std::string> resp(N);
