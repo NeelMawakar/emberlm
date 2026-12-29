@@ -7,6 +7,7 @@
 #include "ember/generate.hpp"
 #include "ember/kernels.hpp"
 #include "ember/quant.hpp"
+#include "ember/threads.hpp"
 #include "random_model.hpp"
 
 using ember::Model;
@@ -319,6 +320,26 @@ TEST_CASE("a model with integer activations stays close to the float one and dec
     for (std::size_t t = 0; t < ids.size(); ++t) {
       const auto row = in.forward(std::span<const std::int32_t>(ids).subspan(t, 1), cache);
       for (std::size_t v = 0; v < V; ++v) REQUIRE(std::fabs(row.data()[v] - li.data()[t * V + v]) < 1e-3 * mag);
+    }
+  }
+}
+
+TEST_CASE("integer matmul gives identical results on 1 and 4 threads, large enough to be split") {
+  const std::size_t n = 200, k = 256, g = 32;
+  const auto w = rv(n * k, 9, 0.5f);
+  for (std::size_t m : {std::size_t(1), std::size_t(3), std::size_t(64)}) {
+    const auto a = rv(m * k, unsigned(m));
+    for (int bits : {8, 4}) {
+      auto q = QMatrix::quantize(w.data(), n, k, bits, g);
+      q.set_int_activations(true);
+      std::vector<float> one(m * n), many(m * n);
+      ember::set_num_threads(1);
+      q.matmul(a.data(), one.data(), m);
+      ember::set_num_threads(4);
+      q.matmul(a.data(), many.data(), m);
+      ember::set_num_threads(1);
+      INFO("m " << m << " bits " << bits);
+      REQUIRE(one == many);
     }
   }
 }

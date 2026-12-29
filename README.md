@@ -64,15 +64,12 @@ Speed, from `./build/ember_bench --sections kernels,intkernels,quant --rounds 7`
 | 4-bit, 64 rows | 14.32 (14.17 to 14.38) | 22.32 (21.81 to 22.42) | 1.56x |
 
 Ranges do not overlap. This also supports the version 1 hypothesis about slow 4-bit: even with the weights in cache, the old
-4-bit kernel ran at 0.72x the 8-bit one (14.3 against 20.2 GFLOP/s), so unpacking and converting nibbles is the cost, not memory.
+4-bit kernel ran at 0.71x the 8-bit one (14.3 against 20.2 GFLOP/s), so unpacking and converting nibbles is the cost, not memory.
 It was inferred from these kernel timings, not from a profiler.
 
 End to end (same run, random model, one thread, ms per token with prompt included, median and range of 7 rounds):
 float32 15.13 (14.49 to 16.27), 8-bit 16.42 (13.21 to 19.83), 4-bit 16.69 (12.98 to 21.75), 8-bit + int8 activations 10.32
-(9.59 to 18.68), 4-bit + int8 activations 11.25 (8.16 to 16.92). The VM was noisier in this run than in an earlier one on the
-same day (where float32 took 9.66 and 8-bit + int8 activations 6.02, 1.60x), so the ranges overlap and the direction
-(integer activations faster than float activations at the same bit width) is consistent across both runs but the size of it
-is not pinned down. The version 1 table below is unchanged and still describes the 2026-12-21 run.
+(9.59 to 18.68), 4-bit + int8 activations 11.25 (8.16 to 16.92). The VM was noisy in this run (float32 took 15.1 ms here), so the ranges overlap and the end-to-end gain is not pinned down; the kernel table above is the firmer result. The version 1 table below is unchanged and still describes the 2026-12-21 run.
 
 ## Kernels
 
