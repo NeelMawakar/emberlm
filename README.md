@@ -141,6 +141,11 @@ vocab 4096, 128-token prompt then 64 decoded tokens; best of 15 runs. Timings on
   `reference/bpe.py` writes. Encoding must give exactly the ids the Python code gives; tests compare against a small committed
   tokenizer with expected ids made by `python3 -m reference.make_tok_golden` (`tests/data/`), against a plain
   rescan-after-every-merge encoder on random merge tables, and, when the reference models exist, the PyTorch-side test vectors.
+  The same class also reads `EMBTOK02`, GPT-2's byte-level BPE (arbitrary token ids from `vocab.json`, GPT-2's pre-tokenizer regex
+  written by hand over UTF-8 with generated Unicode letter/number tables; converter: `python -m reference.gpt2_tokenizer vocab.json merges.txt out.bin`).
+  It is tested against Hugging Face's `GPT2Tokenizer` and the `regex` module on a small GPT-2-style tokenizer trained locally
+  (`tests/data/gpt2_tok_golden.emb`); the published GPT-2 files could not be downloaded in the environment where this was written,
+  so they have not been checked. See `docs/FORMAT.md` and `docs/DECISIONS.md` for the limits (Unicode 15.1 tables, special tokens, invalid UTF-8).
 - **KV cache** (`KVCache`): keys and values of every layer are kept per position, so decoding a token costs one position
   instead of re-running the whole sequence. `forward(ids, cache)` can be called with any split of a sequence (all at once, one
   token at a time, chunks) and `cache.truncate(n)` rewinds; the tests check several splits (whole, 1+15, 15+1, 5+5+6, token by token) against the one-shot call.
