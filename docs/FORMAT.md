@@ -104,6 +104,7 @@ bytes, and the special id is never produced. `decode()` of the special id gives 
 
 `reference/gpt2_tokenizer.py` converts `vocab.json` + `merges.txt` (undoing GPT-2's byte-to-unicode mapping)
 into this format. The special token id is that of `<|endoftext|>` in `vocab.json`, if present.
+
 ## GPT-2 weights (`arch` = 1)
 
 A weight file with metadata `arch` = 1 is a GPT-2 model (Radford et al. 2019); without `arch` (or `arch` = 0) it is the
