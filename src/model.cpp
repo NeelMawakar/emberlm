@@ -35,9 +35,11 @@ void Model::Weight::apply(const float* a, float* c, std::size_t m, std::size_t n
 }
 
 std::size_t Model::weight_bytes() const {
-  std::size_t total = (tok_emb_.size() + final_norm_.size()) * sizeof(float);
+  std::size_t total = (tok_emb_.size() + final_norm_.size() + final_norm_b_.size() + pos_emb_.size()) * sizeof(float);
   for (const Layer& L : layers_)
-    total += (L.attn_norm.size() + L.ffn_norm.size()) * sizeof(float) + L.wq.bytes() + L.wk.bytes() + L.wv.bytes() +
+    total += (L.attn_norm.size() + L.ffn_norm.size() + L.attn_norm_b.size() + L.ffn_norm_b.size() + L.bq.size() +
+              L.bk.size() + L.bv.size() + L.bo.size() + L.b_up.size() + L.b_down.size()) * sizeof(float) +
+             L.wq.bytes() + L.wk.bytes() + L.wv.bytes() +
              L.wo.bytes() + L.w_gate.bytes() + L.w_up.bytes() + L.w_down.bytes();
   return total;
 }
@@ -49,15 +51,21 @@ Model Model::from_container(Container c, QuantOptions quant) {
   m.file_ = std::move(c);
   const Container& f = m.file_;
   Config& g = m.cfg_;
+  if (f.has_meta("arch")) {
+    const auto a = f.meta_int("arch");
+    if (a != 0 && a != 1) throw FormatError("unknown architecture");
+    g.arch = a == 1 ? Arch::Gpt2 : Arch::Llama;
+  }
+  const bool gpt2 = g.arch == Arch::Gpt2;
   g.vocab = meta_size(f, "vocab");
   g.dim = meta_size(f, "dim");
   g.n_layers = meta_size(f, "n_layers");
   g.n_heads = meta_size(f, "n_heads");
   g.ffn = meta_size(f, "ffn");
   g.max_seq = meta_size(f, "max_seq");
-  g.rope_theta = static_cast<float>(f.meta_f64("rope_theta"));
+  if (!gpt2) g.rope_theta = static_cast<float>(f.meta_f64("rope_theta"));  // GPT-2 has no rotary embedding
   g.norm_eps = static_cast<float>(f.meta_f64("norm_eps"));
-  if (g.dim % g.n_heads != 0 || (g.dim / g.n_heads) % 2 != 0)
+  if (g.dim % g.n_heads != 0 || (!gpt2 && (g.dim / g.n_heads) % 2 != 0))
     throw FormatError("dim must divide into heads with an even head size");
   if (g.max_seq > (1u << 20) || g.max_seq * (g.dim / g.n_heads) > (std::size_t{1} << 26))
     throw FormatError("max_seq too large for the rotary tables");
@@ -65,6 +73,10 @@ Model Model::from_container(Container c, QuantOptions quant) {
 
   m.tok_emb_ = weight(f, "tok_emb", {g.vocab, g.dim});
   m.final_norm_ = weight(f, "final_norm", {g.dim});
+  if (gpt2) {
+    m.final_norm_b_ = weight(f, "final_norm_bias", {g.dim});
+    m.pos_emb_ = weight(f, "pos_emb", {g.max_seq, g.dim});
+  }
   const auto mat = [&](const std::string& name, std::size_t rows, std::size_t cols) {
     Weight w{weight(f, name, {rows, cols}), {}};
     if (quant.bits != 0) {
@@ -75,14 +87,27 @@ Model Model::from_container(Container c, QuantOptions quant) {
   };
   for (std::size_t i = 0; i < g.n_layers; ++i) {
     const std::string p = "layers." + std::to_string(i) + ".";
-    m.layers_.push_back({weight(f, p + "attn_norm", {g.dim}), weight(f, p + "ffn_norm", {g.dim}),
-                         mat(p + "wq", g.dim, g.dim), mat(p + "wk", g.dim, g.dim), mat(p + "wv", g.dim, g.dim),
-                         mat(p + "wo", g.dim, g.dim), mat(p + "w_gate", g.ffn, g.dim), mat(p + "w_up", g.ffn, g.dim),
-                         mat(p + "w_down", g.dim, g.ffn)});
+    Layer L{weight(f, p + "attn_norm", {g.dim}), weight(f, p + "ffn_norm", {g.dim}),
+            mat(p + "wq", g.dim, g.dim), mat(p + "wk", g.dim, g.dim), mat(p + "wv", g.dim, g.dim),
+            mat(p + "wo", g.dim, g.dim), {}, mat(p + "w_up", g.ffn, g.dim), mat(p + "w_down", g.dim, g.ffn), {}, {}, {}, {}, {}, {}, {}, {}};
+    if (gpt2) {
+      L.attn_norm_b = weight(f, p + "attn_norm_bias", {g.dim});
+      L.ffn_norm_b = weight(f, p + "ffn_norm_bias", {g.dim});
+      L.bq = weight(f, p + "bq", {g.dim});
+      L.bk = weight(f, p + "bk", {g.dim});
+      L.bv = weight(f, p + "bv", {g.dim});
+      L.bo = weight(f, p + "bo", {g.dim});
+      L.b_up = weight(f, p + "b_up", {g.ffn});
+      L.b_down = weight(f, p + "b_down", {g.dim});
+    } else {
+      L.w_gate = mat(p + "w_gate", g.ffn, g.dim);
+    }
+    m.layers_.push_back(std::move(L));
   }
 
   // angle(pos, i) = pos * theta^(-2i / head_dim), computed in double and rounded once
   const std::size_t half = g.head_dim() / 2;
+  if (gpt2) return m;
   m.rope_cos_.resize(g.max_seq * half);
   m.rope_sin_.resize(g.max_seq * half);
   for (std::size_t pos = 0; pos < g.max_seq; ++pos)
@@ -93,6 +118,35 @@ Model Model::from_container(Container c, QuantOptions quant) {
       m.rope_sin_[pos * half + i] = static_cast<float>(std::sin(a));
     }
   return m;
+}
+
+void Model::norm(const float* x, const Tensor& w, const Tensor& b, float* out, std::size_t rows) const {
+  if (cfg_.arch == Arch::Gpt2) kernels::layernorm_rows(x, w.data(), b.data(), out, rows, cfg_.dim, cfg_.norm_eps);
+  else kernels::rmsnorm_rows(x, w.data(), out, rows, cfg_.dim, cfg_.norm_eps);
+}
+
+void Model::project(const Weight& w, const Tensor& bias, const float* a, float* c, std::size_t m, std::size_t n,
+                    std::size_t k) {
+  w.apply(a, c, m, n, k);
+  if (bias.size() != 0)
+    for (std::size_t r = 0; r < m; ++r)
+      for (std::size_t j = 0; j < n; ++j) c[r * n + j] += bias.data()[j];
+}
+
+// The feed-forward block on `rows` normalized rows h: Llama silu(h Wg^T) * (h Wu^T) Wd^T, GPT-2 gelu(h Wu^T + b) Wd^T + b.
+// `gate` and `up` are scratch of at least [rows, ffn]; the result goes to `out`, [rows, dim].
+void Model::feed_forward(const Layer& L, const float* h, float* out, std::size_t rows, Tensor& gate, Tensor& up) const {
+  const std::size_t D = cfg_.dim, F = cfg_.ffn;
+  if (cfg_.arch == Arch::Gpt2) {
+    project(L.w_up, L.b_up, h, up.data(), rows, F, D);
+    kernels::gelu(up.data(), up.data(), rows * F);
+    project(L.w_down, L.b_down, up.data(), out, rows, D, F);
+  } else {
+    L.w_gate.apply(h, gate.data(), rows, F, D);
+    L.w_up.apply(h, up.data(), rows, F, D);
+    kernels::swiglu(gate.data(), up.data(), gate.data(), rows * F);
+    L.w_down.apply(gate.data(), out, rows, D, F);
+  }
 }
 
 KVCache::KVCache(const Config& cfg, std::size_t capacity) : cfg_(cfg), cap_(capacity == 0 ? cfg.max_seq : capacity) {
@@ -129,6 +183,10 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
 
   for (std::size_t t = 0; t < T; ++t)
     std::memcpy(x.data() + t * D, tok_emb_.data() + static_cast<std::size_t>(ids[t]) * D, D * sizeof(float));
+  const bool gpt2 = g.arch == Arch::Gpt2;
+  if (gpt2)  // learned absolute positions are added to the token embeddings
+    for (std::size_t t = 0; t < T; ++t)
+      for (std::size_t i = 0; i < D; ++i) x.data()[t * D + i] += pos_emb_.data()[(start + t) * D + i];
   emit("embed", x);
 
   const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
@@ -150,12 +208,14 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
     const Layer& L = layers_[li];
     const std::string tag = "layer" + std::to_string(li);
 
-    kernels::rmsnorm_rows(x.data(), L.attn_norm.data(), h.data(), T, D, g.norm_eps);
-    L.wq.apply(h.data(), q.data(), T, D, D);
-    L.wk.apply(h.data(), k.data(), T, D, D);
-    L.wv.apply(h.data(), v.data(), T, D, D);
-    rope(q.data());
-    rope(k.data());
+    norm(x.data(), L.attn_norm, L.attn_norm_b, h.data(), T);
+    project(L.wq, L.bq, h.data(), q.data(), T, D, D);
+    project(L.wk, L.bk, h.data(), k.data(), T, D, D);
+    project(L.wv, L.bv, h.data(), v.data(), T, D, D);
+    if (!gpt2) {
+      rope(q.data());
+      rope(k.data());
+    }
     // append this layer's new keys and values to the cache, head-major
     float* const kc = cache.k_.data() + li * H * cap * hd;
     float* const vc = cache.v_.data() + li * H * cap * hd;
@@ -184,20 +244,17 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
         }
       }
     });
-    L.wo.apply(att.data(), proj.data(), T, D, D);
+    project(L.wo, L.bo, att.data(), proj.data(), T, D, D);
     for (std::size_t i = 0; i < T * D; ++i) x.data()[i] += proj.data()[i];
     emit(tag + ".attn_resid", x);
 
-    kernels::rmsnorm_rows(x.data(), L.ffn_norm.data(), h.data(), T, D, g.norm_eps);
-    L.w_gate.apply(h.data(), gate.data(), T, g.ffn, D);
-    L.w_up.apply(h.data(), up.data(), T, g.ffn, D);
-    kernels::swiglu(gate.data(), up.data(), gate.data(), T * g.ffn);
-    L.w_down.apply(gate.data(), down.data(), T, D, g.ffn);
+    norm(x.data(), L.ffn_norm, L.ffn_norm_b, h.data(), T);
+    feed_forward(L, h.data(), down.data(), T, gate, up);
     for (std::size_t i = 0; i < T * D; ++i) x.data()[i] += down.data()[i];
     emit(tag + ".out", x);
   }
 
-  kernels::rmsnorm_rows(x.data(), final_norm_.data(), h.data(), T, D, g.norm_eps);
+  norm(x.data(), final_norm_, final_norm_b_, h.data(), T);
   emit("final_norm", h);
   Tensor logits({T, g.vocab});
   kernels::matmul_nt(h.data(), tok_emb_.data(), logits.data(), T, g.vocab, D);
@@ -226,18 +283,23 @@ Tensor Model::forward_batch(std::span<const BatchItem> items) const {
   Tensor gate({B, g.ffn}), up({B, g.ffn}), down({B, D});
   for (std::size_t b = 0; b < B; ++b)
     std::memcpy(x.data() + b * D, tok_emb_.data() + static_cast<std::size_t>(items[b].token) * D, D * sizeof(float));
+  const bool gpt2 = g.arch == Arch::Gpt2;
+  if (gpt2)
+    for (std::size_t b = 0; b < B; ++b)
+      for (std::size_t i = 0; i < D; ++i) x.data()[b * D + i] += pos_emb_.data()[items[b].cache->len_ * D + i];
 
   const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
   for (std::size_t li = 0; li < layers_.size(); ++li) {
     const Layer& L = layers_[li];
-    kernels::rmsnorm_rows(x.data(), L.attn_norm.data(), h.data(), B, D, g.norm_eps);
-    L.wq.apply(h.data(), q.data(), B, D, D);
-    L.wk.apply(h.data(), k.data(), B, D, D);
-    L.wv.apply(h.data(), v.data(), B, D, D);
-    for (std::size_t b = 0; b < B; ++b) {  // rotary embedding at each sequence's own position
+    norm(x.data(), L.attn_norm, L.attn_norm_b, h.data(), B);
+    project(L.wq, L.bq, h.data(), q.data(), B, D, D);
+    project(L.wk, L.bk, h.data(), k.data(), B, D, D);
+    project(L.wv, L.bv, h.data(), v.data(), B, D, D);
+    for (std::size_t b = 0; b < B; ++b) {  // rotary embedding (Llama) at each sequence's own position
       const std::size_t pos = items[b].cache->len_;
       for (std::size_t hh = 0; hh < H; ++hh)
         for (float* a : {q.data(), k.data()}) {
+          if (gpt2) break;
           float* p = a + b * D + hh * hd;
           for (std::size_t i = 0; i < half; ++i) {
             const float c = rope_cos_[pos * half + i], s = rope_sin_[pos * half + i];
@@ -274,16 +336,13 @@ Tensor Model::forward_batch(std::span<const BatchItem> items) const {
         }
       }
     });
-    L.wo.apply(att.data(), proj.data(), B, D, D);
+    project(L.wo, L.bo, att.data(), proj.data(), B, D, D);
     for (std::size_t i = 0; i < B * D; ++i) x.data()[i] += proj.data()[i];
-    kernels::rmsnorm_rows(x.data(), L.ffn_norm.data(), h.data(), B, D, g.norm_eps);
-    L.w_gate.apply(h.data(), gate.data(), B, g.ffn, D);
-    L.w_up.apply(h.data(), up.data(), B, g.ffn, D);
-    kernels::swiglu(gate.data(), up.data(), gate.data(), B * g.ffn);
-    L.w_down.apply(gate.data(), down.data(), B, D, g.ffn);
+    norm(x.data(), L.ffn_norm, L.ffn_norm_b, h.data(), B);
+    feed_forward(L, h.data(), down.data(), B, gate, up);
     for (std::size_t i = 0; i < B * D; ++i) x.data()[i] += down.data()[i];
   }
-  kernels::rmsnorm_rows(x.data(), final_norm_.data(), h.data(), B, D, g.norm_eps);
+  norm(x.data(), final_norm_, final_norm_b_, h.data(), B);
   Tensor logits({B, g.vocab});
   kernels::matmul_nt(h.data(), tok_emb_.data(), logits.data(), B, g.vocab, D);
   for (const BatchItem& it : items) ++it.cache->len_;  // commit only after everything succeeded
