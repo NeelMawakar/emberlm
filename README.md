@@ -22,7 +22,7 @@ weights file -> memory map -> tensor kernels (scalar, AVX2) -> transformer -> KV
 - **Continuous batching:** requests join and leave the running batch at every step.
 - **Verification:** each layer's output is compared with a PyTorch reference.
 
-Small models trained by a script in this repository make every test and benchmark reproducible without a large download. GPT-2 support is planned; see [ROADMAP.md](ROADMAP.md).
+Small models trained by a script in this repository make every test and benchmark reproducible without a large download. GPT-2 support is in progress (model and converter done, tokenizer pending); see [ROADMAP.md](ROADMAP.md).
 
 Stack: C++20, CMake, Catch2, AVX2. Python and PyTorch are used only for training the test models and checking results.
 
@@ -48,6 +48,30 @@ time with `__builtin_cpu_supports`, so one binary runs on any x86-64 and on othe
 `tests/test_kernels.cpp` checks both versions against a double-precision reference and against each other. AVX2 `exp` is
 a Cephes-style polynomial, with relative error under about 2e-6 in the tests (see docs/DECISIONS.md).
 No speed figures yet: the benchmark roadmap item will measure them.
+
+## GPT-2
+
+The same `Model` runs GPT-2 (learned positions, LayerNorm, tanh-GELU, biases) when the weight file says `arch` 1
+([docs/FORMAT.md](docs/FORMAT.md)); the KV cache, batching, quantization and server work unchanged. `reference/gpt2_convert.py`
+turns a Hugging Face `GPT2LMHeadModel` into that file. Two new kernels, `layernorm_rows` and `gelu`, have scalar and AVX2 versions.
+
+Checked, in CI and here: against a double-precision implementation in the tests; and against Hugging Face with a small
+**random** GPT-2 (every layer's output and a 12-token greedy continuation), made by
+
+```
+python -m reference.gpt2_convert --random-test-model --out build/reference
+EMBER_REQUIRE_REFERENCE=1 ./build/ember_tests "*GPT-2*"
+```
+
+**Not checked here:** the published 124M weights, because the build environment cannot reach huggingface.co.
+To check them yourself (needs `pip install torch transformers` and network access):
+
+```
+python -m reference.gpt2_convert --model gpt2 --out build/gpt2
+EMBER_GPT2_DIR=build/gpt2 ./build/ember_tests "*published*"
+```
+
+The GPT-2 text splitting and vocabulary are a separate piece (see the roadmap).
 
 ## Forward pass
 

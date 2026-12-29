@@ -150,3 +150,25 @@ The scheduler is single-threaded by design, so the server gives it exactly one o
 
 `ember_bench` runs on random weights so it needs no download or training and can run anywhere, including in the unit tests (on a tiny model). The price is that it cannot say anything about acceptance rates or quality; the README says which numbers come from where.
 Timing on a shared VM drifts, so configurations alternate within each round instead of running one after another, and results are medians with min to max, not the best run (earlier tools in this repository report best-of-N, which flatters; the new tool does not). Every section asserts the property that makes its technique legitimate (identical tokens, agreeing kernels), and a failure turns the exit status to 1, so a speed figure cannot be printed for a build whose outputs disagree in the cases checked (the quantization section only checks that bytes shrink: agreement with float32 is reported but not gated, since random models give near-ties). The speculative draft models are made from the same random weights (first layers of the target, a 4-bit copy, an unrelated model); none gives a useful acceptance rate, which is recorded rather than hidden.
+
+## GPT-2: one forward pass, two architectures
+GPT-2 differs from the Llama-style model in four places (learned positions instead of rotary, LayerNorm with a shift
+instead of RMSNorm, GELU MLP instead of SwiGLU, biases). Instead of a second model class, `Model` reads an `arch`
+metadata value and the shared code branches in three small helpers (`norm`, `project` = matmul plus optional bias,
+`feed_forward`) and at the embedding and rotary steps. The KV cache, batching, quantization, speculative decoding
+and server then work for GPT-2 with no change. Trade-off: a few `if (gpt2)` branches in the hot path instead of
+duplicated 300-line functions; the branches are per layer, not per element, so their cost is negligible.
+Biases are kept in float32 even when the weight matrices are quantized (they are tiny and added after the matmul).
+
+The converter refuses configurations the engine does not implement (a different activation, per-layer attention
+scaling, upcast attention) rather than loading them and silently computing something else.
+
+GELU's tanh is written as `1 - 2 / (e^(2u) + 1)` in the AVX2 kernel so it reuses the vectorized `exp`; `exp` is
+clamped, so large `|u|` saturates to exactly +-1 instead of producing inf/inf. LayerNorm computes the variance in two
+passes (mean first): the one-pass `E[x^2] - mean^2` form loses digits when the mean is large relative to the spread.
+
+How it is checked: (1) a double-precision implementation written in the test from the formulas, layer by layer;
+(2) Hugging Face `GPT2LMHeadModel` with small random weights (biases and LayerNorm shifts randomized so none can be
+ignored), every layer's activation and a greedy continuation, in CI; (3) a NumPy forward pass over the exported file
+alone. The published 124M weights could not be downloaded from the build environment, so that check is left to the
+owner (command in README); nothing here claims it was run.
