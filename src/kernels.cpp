@@ -87,5 +87,11 @@ void silu(const float* x, float* out, std::size_t n) {
 void swiglu(const float* gate, const float* up, float* out, std::size_t n) {
   using_avx2() ? avx2::swiglu(gate, up, out, n) : scalar::swiglu(gate, up, out, n);
 }
+void layernorm_rows(const float* x, const float* w, const float* b, float* out, std::size_t rows, std::size_t dim, float eps) {
+  using_avx2() ? avx2::layernorm_rows(x, w, b, out, rows, dim, eps) : scalar::layernorm_rows(x, w, b, out, rows, dim, eps);
+}
+void gelu(const float* x, float* out, std::size_t n) {
+  using_avx2() ? avx2::gelu(x, out, n) : scalar::gelu(x, out, n);
+}
 
 }  // namespace ember::kernels

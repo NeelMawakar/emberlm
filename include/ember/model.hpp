@@ -1,7 +1,8 @@
 #pragma once
-// A Llama-style decoder (RMSNorm, rotary embeddings, SwiGLU, no biases) whose weights are
-// memory-mapped from a file written by reference/build.py. The model is specified in
-// docs/FORMAT.md. `forward(ids)` runs a whole sequence from scratch; `forward(ids, cache)`
+// A decoder-only transformer whose weights are memory-mapped from a file (docs/FORMAT.md). Two
+// architectures share the code: Llama-style (RMSNorm, rotary embeddings, SwiGLU, no biases; written by
+// reference/build.py) and GPT-2 (learned positions, LayerNorm, GELU, biases; written by
+// reference/gpt2_convert.py), chosen by the file's `arch` metadata. `forward(ids)` runs a whole sequence from scratch; `forward(ids, cache)`
 // continues a sequence whose keys and values are already in a KVCache.
 
 #include <cstdint>
@@ -17,7 +18,10 @@
 
 namespace ember {
 
+enum class Arch { Llama = 0, Gpt2 = 1 };
+
 struct Config {
+  Arch arch = Arch::Llama;
   std::size_t vocab = 0, dim = 0, n_layers = 0, n_heads = 0, ffn = 0, max_seq = 0;
   float rope_theta = 10000.0f, norm_eps = 1e-5f;
   std::size_t head_dim() const { return dim / n_heads; }
@@ -99,12 +103,19 @@ class Model {
   };
   struct Layer {
     Tensor attn_norm, ffn_norm;
-    Weight wq, wk, wv, wo, w_gate, w_up, w_down;
+    Weight wq, wk, wv, wo, w_gate, w_up, w_down;  // w_gate is unused (empty) for GPT-2
+    // GPT-2 only (empty for Llama): LayerNorm shifts and the bias of every projection.
+    Tensor attn_norm_b, ffn_norm_b, bq, bk, bv, bo, b_up, b_down;
   };
+  // Helpers shared by the two forward paths. `rows` rows of width dim (or n for project).
+  void norm(const float* x, const Tensor& w, const Tensor& b, float* out, std::size_t rows) const;
+  static void project(const Weight& w, const Tensor& bias, const float* a, float* c, std::size_t m, std::size_t n,
+                      std::size_t k);
+  void feed_forward(const Layer& L, const float* h, float* out, std::size_t rows, Tensor& gate, Tensor& up) const;
   QuantOptions quant_;
   Container file_;  // owns the mapping every weight Tensor points into
   Config cfg_;
-  Tensor tok_emb_, final_norm_;
+  Tensor tok_emb_, final_norm_, final_norm_b_, pos_emb_;  // the last two only for GPT-2
   std::vector<Layer> layers_;
   std::vector<float> rope_cos_, rope_sin_;  // [max_seq, head_dim / 2]
 };

@@ -59,3 +59,28 @@ Tokens 0-255 are raw bytes. To encode: cut the text into pieces, then in each pi
 adjacent pair with the lowest merge index until none applies. A piece is an optional single space followed
 by a run of one class — letters (ASCII letters and every byte >= 128), digits, or other non-whitespace — or
 else a single whitespace byte. Merges never cross pieces.
+
+## GPT-2 weights (`arch` = 1)
+
+A weight file with metadata `arch` = 1 is a GPT-2 model (Radford et al. 2019); without `arch` (or `arch` = 0) it is the
+Llama-style model above. GPT-2 files have metadata `arch vocab dim n_layers n_heads ffn max_seq norm_eps` (no
+`rope_theta`; `dim` must divide by `n_heads` but the head size may be odd) and these f32 tensors, written by
+`reference/gpt2_convert.py` from a Hugging Face `GPT2LMHeadModel` (shapes `[out, in]`):
+
+| name | shape |
+|---|---|
+| `tok_emb` (also the output head) | `[vocab, dim]` |
+| `pos_emb` (learned positions) | `[max_seq, dim]` |
+| `final_norm`, `final_norm_bias` | `[dim]` |
+| `layers.{i}.attn_norm`, `attn_norm_bias`, `ffn_norm`, `ffn_norm_bias` | `[dim]` |
+| `layers.{i}.wq`, `wk`, `wv`, `wo` | `[dim, dim]` |
+| `layers.{i}.bq`, `bk`, `bv`, `bo`, `b_down` | `[dim]` |
+| `layers.{i}.w_up`, `layers.{i}.b_up` | `[ffn, dim]`, `[ffn]` |
+| `layers.{i}.w_down` | `[dim, ffn]` |
+
+Forward pass: `x = tok_emb[id] + pos_emb[position]`; per layer `x += Wo(attn(LN(x)))` then
+`x += W_down(gelu(W_up LN(x) + b_up)) + b_down`; logits `LN_f(x) tok_emb^T`. LayerNorm is
+`(x - mean) / sqrt(var + eps) * weight + bias` with the biased variance; GELU is the tanh form
+`0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))` (Hugging Face `gelu_new`). Attention is causal with scale `1/sqrt(head_dim)`.
+Hugging Face stores projections transposed (`Conv1D`, `[in, out]`) with q, k, v fused into `c_attn`;
+the converter transposes and splits them. Reference files for GPT-2 use the same `act.*` names as above.
