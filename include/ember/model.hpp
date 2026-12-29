@@ -56,6 +56,7 @@ class KVCache {
 struct QuantOptions {
   int bits = 0;
   std::size_t group = 32;
+  bool int_activations = false;  // also quantize activations to int8 and use integer dot products (bits must be 8 or 4)
 };
 
 class Model {

@@ -36,12 +36,18 @@ class QMatrix {
   // c[m, rows] = a[m, cols] * W^T, using the AVX2 kernel when the CPU has it.
   void matmul(const float* a, float* c, std::size_t m) const;
 
+  // When on, matmul() quantizes the activations to int8 per group and uses integer dot products (see kernels.hpp).
+  // Faster on some CPUs, and less exact: activation rounding adds error to every product.
+  void set_int_activations(bool on) { int_act_ = on; }
+  bool int_activations() const { return int_act_; }
+
   const std::uint8_t* q_data() const { return q_.data(); }
   const float* scales() const { return scales_.data(); }
 
  private:
   std::size_t rows_ = 0, cols_ = 0, group_ = 0;
   int bits_ = 0;
+  bool int_act_ = false;
   std::vector<std::uint8_t> q_;  // 8-bit: int8 two's complement; 4-bit: packed nibbles
   std::vector<float> scales_;    // [rows][cols / group]
 };

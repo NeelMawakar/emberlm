@@ -5,6 +5,41 @@
 #include "ember/kernels.hpp"
 
 namespace ember::kernels::scalar {
+// Integer dot product of one group; exact in int32 (at most 127 * 127 * group).
+void matmul_nt_q8_int_pre(const std::int8_t* qa, const float* as, const std::int8_t* q, const float* scales, float* c,
+                          std::size_t m, std::size_t n, std::size_t k, std::size_t group) {
+  const std::size_t gpr = k / group;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t j = 0; j < n; ++j) {
+      float acc = 0.0f;
+      for (std::size_t g = 0; g < gpr; ++g) {
+        std::int32_t s = 0;
+        for (std::size_t t = 0; t < group; ++t) s += std::int32_t(qa[i * k + g * group + t]) * std::int32_t(q[j * k + g * group + t]);
+        acc += static_cast<float>(s) * (scales[j * gpr + g] * as[i * gpr + g]);
+      }
+      c[i * n + j] = acc;
+    }
+}
+
+void matmul_nt_q4_int_pre(const std::int8_t* qa, const float* as, const std::uint8_t* q, const float* scales, float* c,
+                          std::size_t m, std::size_t n, std::size_t k, std::size_t group) {
+  const std::size_t gpr = k / group;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t j = 0; j < n; ++j) {
+      float acc = 0.0f;
+      for (std::size_t g = 0; g < gpr; ++g) {
+        std::int32_t s = 0;
+        for (std::size_t t = 0; t < group; ++t) {
+          const std::size_t idx = j * k + g * group + t;
+          const int w = ((q[idx / 2] >> (idx % 2 == 0 ? 0 : 4)) & 0xF) - 8;
+          s += std::int32_t(qa[i * k + g * group + t]) * w;
+        }
+        acc += static_cast<float>(s) * (scales[j * gpr + g] * as[i * gpr + g]);
+      }
+      c[i * n + j] = acc;
+    }
+}
+
 
 void matmul_nt(const float* a, const float* b, float* c, std::size_t m, std::size_t n, std::size_t k) {
   for (std::size_t i = 0; i < m; ++i) {

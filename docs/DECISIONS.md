@@ -180,3 +180,26 @@ How it is checked: (1) a double-precision implementation written in the test fro
 ignored), every layer's activation and a greedy continuation, in CI; (3) a NumPy forward pass over the exported file
 alone. The published 124M weights could not be downloaded from the build environment, so that check is left to the
 owner (command in README); nothing here claims it was run.
+
+## Integer kernels (activations quantized to int8)
+
+Group size and scales: activations use the weights' group (32 by default) and absmax rule, scale = max|x|/127, so a single
+outlier only costs resolution inside its own group. Values are clamped to [-127, 127] (never -128) so |x| fits in 7 bits.
+This is the layout of llama.cpp's Q8_0 activations, written from that description.
+
+AVX2 has no signed x signed byte multiply: `maddubs` takes one unsigned and one signed operand. The kernel uses |w| as the
+unsigned operand and `sign(a, w)` as the signed one; |w| * (a * sgn w) = w * a (and a zero weight zeroes the product). `maddubs`
+adds adjacent pairs into int16 with saturation, so correctness depends on the bound 2 * 127 * 127 = 32258 < 32767, which holds
+only because -128 is never produced. A test uses +-127 everywhere to check there is no saturation. 4-bit weights are unpacked
+to signed bytes (nibble - 8) and then take the same path, so the only 4-bit-specific code is the unpack.
+
+Exactness: each group's int32 sum is exact (at most 127*127*group), and float arithmetic happens once per group, in the same
+order in scalar and AVX2 code, so the two agree bit for bit. That is a stronger test than the float kernels allow. A scalar tail
+handles groups that are not a multiple of 32 (the tests use 6, 16, 48).
+
+Activation quantization is a single scalar function, not vectorized: it is O(m*k) against O(m*n*k) for the matmul. If a profile
+of larger models shows it matters, vectorize it, but then scalar and AVX2 must be made to round identically (`nearbyint`).
+Buffers are thread-local and reused, so a matmul does not allocate after the first call.
+
+Trade-off: this adds rounding error to every product (kept optional, off by default) in exchange for 1.4x to 1.6x kernel
+throughput here. Quality on trained models is not measured (see README).

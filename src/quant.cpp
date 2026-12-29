@@ -54,6 +54,11 @@ void QMatrix::dequantize(float* out) const {
 
 void QMatrix::matmul(const float* a, float* c, std::size_t m) const {
   if (empty()) throw std::logic_error("empty QMatrix");
+  if (int_act_) {
+    if (bits_ == 8) kernels::matmul_nt_q8_int(a, reinterpret_cast<const std::int8_t*>(q_.data()), scales_.data(), c, m, rows_, cols_, group_);
+    else kernels::matmul_nt_q4_int(a, q_.data(), scales_.data(), c, m, rows_, cols_, group_);
+    return;
+  }
   if (bits_ == 8) kernels::matmul_nt_q8(a, reinterpret_cast<const std::int8_t*>(q_.data()), scales_.data(), c, m, rows_, cols_, group_);
   else kernels::matmul_nt_q4(a, q_.data(), scales_.data(), c, m, rows_, cols_, group_);
 }

@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below). [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below) and integer kernels (int8 activations with integer dot products, `--int-act 1`). [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -38,6 +38,41 @@ ctest --test-dir build --output-on-failure
 
 Sanitizer builds: add `-DEMBER_SANITIZE=address` (AddressSanitizer + UBSan) or `-DEMBER_SANITIZE=thread`.
 CI runs all three. Design notes are in [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Integer kernels
+
+By default quantized weights are converted to float inside the dot product and multiplied with float activations. With
+`QuantOptions::int_activations` (`--int-act 1` on `ember_eval` and `ember_server`; needs `--quant 8|4`) the activations are
+also quantized, per group of 32, to int8 with an absmax scale, and each group's dot product is an exact int32 sum:
+`c = sum over groups of (int dot) * weight_scale * activation_scale`. The AVX2 kernel uses `maddubs`/`madd` on 32 values
+at a time (see docs/DECISIONS.md for the sign trick and why it cannot overflow). Scalar and AVX2 add the groups in the same
+order, so they agree **bit for bit**, and the tests compare both with an exact integer reference.
+
+Cost: the activation rounding adds error on top of the weight error. In the tests a 256-wide row product differs from the
+float-activation path by under 1% RMS and a small random model's logits by under 5% of the largest logit; I have **not** measured
+perplexity on a trained model with it (PyTorch could not be installed here, so the trained reference models were not built).
+Treat the quality cost as unmeasured beyond those tests.
+
+Speed, from `./build/ember_bench --sections kernels,intkernels,quant --rounds 7` on 2026-12-29 (Intel Xeon @ 2.30 GHz cloud VM,
+4 vCPUs, one thread, GCC 13.3, full output in [bench/results/2026-12-29-4vcpu-int-kernels.md](bench/results/2026-12-29-4vcpu-int-kernels.md)):
+
+| kernel, cache-resident 1376x512 matrix | float act, AVX2 (GFLOP/s) | int act, AVX2 | ratio |
+|---|---|---|---|
+| 8-bit, 1 row | 20.24 (19.98 to 20.41) | 27.51 (27.29 to 27.75) | 1.36x |
+| 8-bit, 64 rows | 19.89 (17.16 to 20.09) | 32.20 (31.27 to 32.70) | 1.62x |
+| 4-bit, 1 row | 14.33 (13.41 to 14.57) | 22.04 (21.80 to 22.22) | 1.54x |
+| 4-bit, 64 rows | 14.32 (14.17 to 14.38) | 22.32 (21.81 to 22.42) | 1.56x |
+
+Ranges do not overlap. This also supports the version 1 hypothesis about slow 4-bit: even with the weights in cache, the old
+4-bit kernel ran at 0.72x the 8-bit one (14.3 against 20.2 GFLOP/s), so unpacking and converting nibbles is the cost, not memory.
+It was inferred from these kernel timings, not from a profiler.
+
+End to end (same run, random model, one thread, ms per token with prompt included, median and range of 7 rounds):
+float32 15.13 (14.49 to 16.27), 8-bit 16.42 (13.21 to 19.83), 4-bit 16.69 (12.98 to 21.75), 8-bit + int8 activations 10.32
+(9.59 to 18.68), 4-bit + int8 activations 11.25 (8.16 to 16.92). The VM was noisier in this run than in an earlier one on the
+same day (where float32 took 9.66 and 8-bit + int8 activations 6.02, 1.60x), so the ranges overlap and the direction
+(integer activations faster than float activations at the same bit width) is consistent across both runs but the size of it
+is not pinned down. The version 1 table below is unchanged and still describes the 2026-12-21 run.
 
 ## Kernels
 

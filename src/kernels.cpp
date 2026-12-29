@@ -1,6 +1,10 @@
 #include <atomic>
 
 #include "ember/kernels.hpp"
+
+#include <cmath>
+
+#include <vector>
 #include "ember/threads.hpp"
 
 namespace ember::kernels {
@@ -74,6 +78,54 @@ void matmul_nt_q4(const float* a, const std::uint8_t* q, const float* s, float* 
     float* cp = c + i0 * n + j0;
     fast ? avx2::matmul_nt_q4(ap, qp, sp, cp, rows, cols, k, g) : scalar::matmul_nt_q4(ap, qp, sp, cp, rows, cols, k, g);
   });
+}
+
+void quantize_activations(const float* a, std::size_t m, std::size_t k, std::size_t group, std::int8_t* qa, float* as) {
+  const std::size_t gpr = k / group;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t g = 0; g < gpr; ++g) {
+      const float* p = a + i * k + g * group;
+      float amax = 0.0f;
+      for (std::size_t t = 0; t < group; ++t) amax = std::fmax(amax, std::fabs(p[t]));
+      const float scale = amax / 127.0f;
+      as[i * gpr + g] = scale;
+      for (std::size_t t = 0; t < group; ++t)
+        qa[i * k + g * group + t] =
+            scale == 0.0f ? 0 : static_cast<std::int8_t>(std::fmin(127.0f, std::fmax(-127.0f, std::nearbyint(p[t] / scale))));
+    }
+}
+
+namespace {
+template <class Q, class Scalar, class Fast>
+void int_matmul(const float* a, const Q* q, std::size_t q_per_row_den, const float* s, float* c, std::size_t m, std::size_t n,
+                std::size_t k, std::size_t g, Scalar scalar_fn, Fast fast_fn) {
+  const std::size_t gpr = k / g;
+  thread_local std::vector<std::int8_t> qa;  // per calling thread; the workers below only read it
+  thread_local std::vector<float> as;
+  qa.resize(m * k);
+  as.resize(m * gpr);
+  quantize_activations(a, m, k, g, qa.data(), as.data());
+  const bool fast = using_avx2();
+  const std::int8_t* qap = qa.data();
+  const float* asp = as.data();
+  split_matmul(m, n, k, [&](std::size_t i0, std::size_t rows, std::size_t j0, std::size_t cols) {
+    const std::int8_t* ap = qap + i0 * k;
+    const float* aS = asp + i0 * gpr;
+    const Q* qp = q + j0 * k / q_per_row_den;
+    const float* sp = s + j0 * gpr;
+    float* cp = c + i0 * n + j0;
+    fast ? fast_fn(ap, aS, qp, sp, cp, rows, cols, k, g) : scalar_fn(ap, aS, qp, sp, cp, rows, cols, k, g);
+  });
+}
+}  // namespace
+
+void matmul_nt_q8_int(const float* a, const std::int8_t* q, const float* s, float* c, std::size_t m, std::size_t n,
+                      std::size_t k, std::size_t g) {
+  int_matmul(a, q, 1, s, c, m, n, k, g, scalar::matmul_nt_q8_int_pre, avx2::matmul_nt_q8_int_pre);
+}
+void matmul_nt_q4_int(const float* a, const std::uint8_t* q, const float* s, float* c, std::size_t m, std::size_t n,
+                      std::size_t k, std::size_t g) {
+  int_matmul(a, q, 2, s, c, m, n, k, g, scalar::matmul_nt_q4_int_pre, avx2::matmul_nt_q4_int_pre);
 }
 void softmax_rows(float* x, std::size_t rows, std::size_t cols) {
   using_avx2() ? avx2::softmax_rows(x, rows, cols) : scalar::softmax_rows(x, rows, cols);
