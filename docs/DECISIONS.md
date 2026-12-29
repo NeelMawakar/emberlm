@@ -158,6 +158,7 @@ The letter and number classes are sorted range tables in `src/unicode_tables.inc
 Invalid UTF-8 has no defined behaviour in the regex implementations (they work on valid strings), so each offending byte is a one-byte code point of class "other"; every input still encodes and decodes back to the same bytes, which is the property the tests require.
 `<|endoftext|>` is not parsed out of the text: `encode()` is a pure function of bytes, so untrusted text can never inject a control token. A caller that wants the special id appends it itself (`special_id()`). Hugging Face's tokenizers parse it by default, so strings containing that literal differ by design; the golden strings avoid it.
 The format stores each merge's result id explicitly and the loader checks that its bytes are left + right, because GPT-2's merges can create the same token two ways and the ids are not `256 + rank`. The published GPT-2 `vocab.json`/`merges.txt` could not be downloaded where this was written, so equality with them is argued from the tests on a small locally trained tokenizer, not measured.
+
 ## GPT-2: one forward pass, two architectures
 GPT-2 differs from the Llama-style model in four places (learned positions instead of rotary, LayerNorm with a shift
 instead of RMSNorm, GELU MLP instead of SwiGLU, biases). Instead of a second model class, `Model` reads an `arch`
