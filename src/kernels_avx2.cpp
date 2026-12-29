@@ -66,6 +66,16 @@ EMBER_AVX2 inline __m256 silu8(__m256 x) {
   return _mm256_andnot_ps(_mm256_cmp_ps(x, _mm256_set1_ps(-88.0f), _CMP_LT_OQ), y);
 }
 
+// gelu(x) = 0.5 x (1 + tanh(u)), u = sqrt(2/pi) (x + 0.044715 x^3), with tanh(u) = 1 - 2 / (e^(2u) + 1).
+// exp8 clamps, so for large |u| this saturates cleanly to +-1 (e^(2u) finite, never inf / inf).
+EMBER_AVX2 inline __m256 gelu8(__m256 x) {
+  const __m256 x3 = _mm256_mul_ps(_mm256_mul_ps(x, x), x);
+  const __m256 u = _mm256_mul_ps(_mm256_set1_ps(0.7978845608028654f), _mm256_fmadd_ps(_mm256_set1_ps(0.044715f), x3, x));
+  const __m256 e = exp8(_mm256_add_ps(u, u));
+  const __m256 t = _mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_div_ps(_mm256_set1_ps(2.0f), _mm256_add_ps(e, _mm256_set1_ps(1.0f))));
+  return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), _mm256_add_ps(_mm256_set1_ps(1.0f), t));
+}
+
 EMBER_AVX2 inline float dot(const float* a, const float* b, std::size_t k) {
   __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
   std::size_t p = 0;
@@ -196,6 +206,46 @@ EMBER_AVX2 void rmsnorm_rows(const float* x, const float* weight, float* out, st
   }
 }
 
+EMBER_AVX2 void gelu(const float* x, float* out, std::size_t n) {
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) _mm256_storeu_ps(out + i, gelu8(_mm256_loadu_ps(x + i)));
+  if (i < n) {
+    alignas(32) float buf[8] = {};
+    for (std::size_t t = 0; t < n - i; ++t) buf[t] = x[i + t];
+    _mm256_store_ps(buf, gelu8(_mm256_load_ps(buf)));
+    for (std::size_t t = 0; t < n - i; ++t) out[i + t] = buf[t];
+  }
+}
+
+EMBER_AVX2 void layernorm_rows(const float* x, const float* weight, const float* bias, float* out, std::size_t rows,
+                               std::size_t dim, float eps) {
+  for (std::size_t r = 0; r < rows; ++r) {
+    const float* in = x + r * dim;
+    float* o = out + r * dim;
+    __m256 acc = _mm256_setzero_ps();
+    std::size_t i = 0;
+    for (; i + 8 <= dim; i += 8) acc = _mm256_add_ps(acc, _mm256_loadu_ps(in + i));
+    float sum = hsum(acc);
+    for (; i < dim; ++i) sum += in[i];
+    const float mean = sum / static_cast<float>(dim);
+    const __m256 vm = _mm256_set1_ps(mean);
+    acc = _mm256_setzero_ps();
+    for (i = 0; i + 8 <= dim; i += 8) {
+      const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(in + i), vm);
+      acc = _mm256_fmadd_ps(d, d, acc);
+    }
+    float var = hsum(acc);
+    for (; i < dim; ++i) var += (in[i] - mean) * (in[i] - mean);
+    const float scale = 1.0f / std::sqrt(var / static_cast<float>(dim) + eps);
+    const __m256 vs = _mm256_set1_ps(scale);
+    for (i = 0; i + 8 <= dim; i += 8) {
+      const __m256 d = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(in + i), vm), vs);
+      _mm256_storeu_ps(o + i, _mm256_fmadd_ps(d, _mm256_loadu_ps(weight + i), _mm256_loadu_ps(bias + i)));
+    }
+    for (; i < dim; ++i) o[i] = (in[i] - mean) * scale * weight[i] + bias[i];
+  }
+}
+
 EMBER_AVX2 void silu(const float* x, float* out, std::size_t n) {
   std::size_t i = 0;
   for (; i + 8 <= n; i += 8) _mm256_storeu_ps(out + i, silu8(_mm256_loadu_ps(x + i)));
@@ -288,6 +338,8 @@ void softmax_rows(float*, std::size_t, std::size_t) {}
 void rmsnorm_rows(const float*, const float*, float*, std::size_t, std::size_t, float) {}
 void silu(const float*, float*, std::size_t) {}
 void swiglu(const float*, const float*, float*, std::size_t) {}
+void layernorm_rows(const float*, const float*, const float*, float*, std::size_t, std::size_t, float) {}
+void gelu(const float*, float*, std::size_t) {}
 }  // namespace ember::kernels::avx2
 
 #endif

@@ -42,6 +42,13 @@ void silu(const float* x, float* out, std::size_t n);
 // SwiGLU: out = silu(gate) * up. out may equal gate or up.
 void swiglu(const float* gate, const float* up, float* out, std::size_t n);
 
+// LayerNorm (Ba et al. 2016): (x - mean) / sqrt(var + eps) * weight + bias, per row, with the biased
+// variance, as GPT-2 uses. `out` may equal `x`.
+// GELU in the tanh form GPT-2 uses ("gelu_new"): 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))).
+void layernorm_rows(const float* x, const float* weight, const float* bias, float* out, std::size_t rows,
+                    std::size_t dim, float eps);
+void gelu(const float* x, float* out, std::size_t n);
+
 namespace scalar {
 void matmul_nt_q8(const float* a, const std::int8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
                   std::size_t k, std::size_t group);
@@ -53,6 +60,9 @@ void rmsnorm_rows(const float* x, const float* weight, float* out, std::size_t r
                   float eps);
 void silu(const float* x, float* out, std::size_t n);
 void swiglu(const float* gate, const float* up, float* out, std::size_t n);
+void layernorm_rows(const float* x, const float* weight, const float* bias, float* out, std::size_t rows,
+                    std::size_t dim, float eps);
+void gelu(const float* x, float* out, std::size_t n);
 }  // namespace scalar
 
 // Only call these when avx2_supported() is true.
@@ -67,6 +77,9 @@ void rmsnorm_rows(const float* x, const float* weight, float* out, std::size_t r
                   float eps);
 void silu(const float* x, float* out, std::size_t n);
 void swiglu(const float* gate, const float* up, float* out, std::size_t n);
+void layernorm_rows(const float* x, const float* weight, const float* bias, float* out, std::size_t rows,
+                    std::size_t dim, float eps);
+void gelu(const float* x, float* out, std::size_t n);
 }  // namespace avx2
 
 }  // namespace ember::kernels
