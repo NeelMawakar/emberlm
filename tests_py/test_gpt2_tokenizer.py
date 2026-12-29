@@ -27,6 +27,9 @@ def _in(r, cp):
 
 
 def test_committed_tables_are_what_the_generator_writes():
+    import unicodedata
+    if unicodedata.unidata_version != "15.1.0":  # the tables were generated with Unicode 15.1; other Pythons differ
+        pytest.skip(f"this Python has Unicode {unicodedata.unidata_version}, the committed tables are 15.1.0")
     assert open(os.path.join(ROOT, "src/unicode_tables.inc")).read() == gen_unicode.render()
 
 
