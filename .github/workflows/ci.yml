@@ -42,9 +42,11 @@ jobs:
       - name: Install Python packages
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          .venv/bin/pip install numpy torch transformers --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       - name: Build reference models
-        run: .venv/bin/python -m reference.build --out build/reference --steps-scale 0.05
+        run: |
+          .venv/bin/python -m reference.build --out build/reference --steps-scale 0.05
+          .venv/bin/python -m reference.gpt2_convert --random-test-model --out build/reference
       - name: Build
         run: |
           cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DEMBER_SANITIZE=address

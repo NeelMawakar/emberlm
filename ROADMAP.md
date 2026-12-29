@@ -19,7 +19,7 @@ Work goes in order. Each item ships with tests and documentation. Version 1 is c
 
 Target: December 31. Version 1 measured several techniques that did not pay off. Version 2 runs a well-known model and goes after the causes.
 
-- [ ] **GPT-2.** Learned positions, LayerNorm, GELU and biases, GPT-2's exact text splitting, and a weight converter. Checked layer by layer against PyTorch with small random GPT-2 models in CI, and against the published weights where they can be downloaded. If they cannot be, say so and leave that check to the owner.
+- [ ] **GPT-2.** (Model, kernels and converter done; tokenizer in progress.) Learned positions, LayerNorm, GELU and biases, GPT-2's exact text splitting, and a weight converter. Checked layer by layer against PyTorch with small random GPT-2 models in CI, and against the published weights where they can be downloaded. If they cannot be, say so and leave that check to the owner.
 - [ ] **Integer kernels.** Quantized activations and integer dot products, with scalar and AVX2 versions tested against each other. In version 1, 4-bit weights ran at 0.73x the speed of full precision; profile first, then report the new figure either way.
 - [ ] **Quantized file format.** Memory-mapped 8-bit and 4-bit weights, so memory use really falls. Versioned and checksummed; corrupt files are rejected, with fuzz tests.
 - [ ] **Paged KV cache with shared prefixes.** Fixed-size pages, reference counts and copy-on-write, so requests with the same opening reuse work. Output must be identical with sharing on or off.

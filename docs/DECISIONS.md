@@ -158,3 +158,24 @@ The letter and number classes are sorted range tables in `src/unicode_tables.inc
 Invalid UTF-8 has no defined behaviour in the regex implementations (they work on valid strings), so each offending byte is a one-byte code point of class "other"; every input still encodes and decodes back to the same bytes, which is the property the tests require.
 `<|endoftext|>` is not parsed out of the text: `encode()` is a pure function of bytes, so untrusted text can never inject a control token. A caller that wants the special id appends it itself (`special_id()`). Hugging Face's tokenizers parse it by default, so strings containing that literal differ by design; the golden strings avoid it.
 The format stores each merge's result id explicitly and the loader checks that its bytes are left + right, because GPT-2's merges can create the same token two ways and the ids are not `256 + rank`. The published GPT-2 `vocab.json`/`merges.txt` could not be downloaded where this was written, so equality with them is argued from the tests on a small locally trained tokenizer, not measured.
+## GPT-2: one forward pass, two architectures
+GPT-2 differs from the Llama-style model in four places (learned positions instead of rotary, LayerNorm with a shift
+instead of RMSNorm, GELU MLP instead of SwiGLU, biases). Instead of a second model class, `Model` reads an `arch`
+metadata value and the shared code branches in three small helpers (`norm`, `project` = matmul plus optional bias,
+`feed_forward`) and at the embedding and rotary steps. The KV cache, batching, quantization, speculative decoding
+and server then work for GPT-2 with no change. Trade-off: a few `if (gpt2)` branches in the hot path instead of
+duplicated 300-line functions; the branches are per layer, not per element, so their cost is negligible.
+Biases are kept in float32 even when the weight matrices are quantized (they are tiny and added after the matmul).
+
+The converter refuses configurations the engine does not implement (a different activation, per-layer attention
+scaling, upcast attention) rather than loading them and silently computing something else.
+
+GELU's tanh is written as `1 - 2 / (e^(2u) + 1)` in the AVX2 kernel so it reuses the vectorized `exp`; `exp` is
+clamped, so large `|u|` saturates to exactly +-1 instead of producing inf/inf. LayerNorm computes the variance in two
+passes (mean first): the one-pass `E[x^2] - mean^2` form loses digits when the mean is large relative to the spread.
+
+How it is checked: (1) a double-precision implementation written in the test from the formulas, layer by layer;
+(2) Hugging Face `GPT2LMHeadModel` with small random weights (biases and LayerNorm shifts randomized so none can be
+ignored), every layer's activation and a greedy continuation, in CI; (3) a NumPy forward pass over the exported file
+alone. The published 124M weights could not be downloaded from the build environment, so that check is left to the
+owner (command in README); nothing here claims it was run.

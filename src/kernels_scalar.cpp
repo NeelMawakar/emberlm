@@ -86,4 +86,24 @@ void swiglu(const float* gate, const float* up, float* out, std::size_t n) {
   for (std::size_t i = 0; i < n; ++i) out[i] = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
 }
 
+void layernorm_rows(const float* x, const float* weight, const float* bias, float* out, std::size_t rows,
+                    std::size_t dim, float eps) {
+  for (std::size_t r = 0; r < rows; ++r) {
+    const float* in = x + r * dim;
+    float* o = out + r * dim;
+    float mean = 0.0f;
+    for (std::size_t i = 0; i < dim; ++i) mean += in[i];
+    mean /= static_cast<float>(dim);
+    float var = 0.0f;  // two passes: the one-pass sum(x^2) - mean^2 loses precision when the mean is large
+    for (std::size_t i = 0; i < dim; ++i) var += (in[i] - mean) * (in[i] - mean);
+    const float scale = 1.0f / std::sqrt(var / static_cast<float>(dim) + eps);
+    for (std::size_t i = 0; i < dim; ++i) o[i] = (in[i] - mean) * scale * weight[i] + bias[i];
+  }
+}
+
+void gelu(const float* x, float* out, std::size_t n) {
+  constexpr float k = 0.7978845608028654f;  // sqrt(2 / pi)
+  for (std::size_t i = 0; i < n; ++i) out[i] = 0.5f * x[i] * (1.0f + std::tanh(k * (x[i] + 0.044715f * x[i] * x[i] * x[i])));
+}
+
 }  // namespace ember::kernels::scalar
