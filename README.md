@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete** . [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below). [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -22,7 +22,7 @@ weights file -> memory map -> tensor kernels (scalar, AVX2) -> transformer -> KV
 - **Continuous batching:** requests join and leave the running batch at every step.
 - **Verification:** each layer's output is compared with a PyTorch reference.
 
-Small models trained by a script in this repository make every test and benchmark reproducible without a large download. GPT-2 support is in progress (model and converter done, tokenizer pending); see [ROADMAP.md](ROADMAP.md).
+Small models trained by a script in this repository make every test and benchmark reproducible without a large download. GPT-2 is supported (model, converter and tokenizer; the published weights have not been checked here); see [ROADMAP.md](ROADMAP.md).
 
 Stack: C++20, CMake, Catch2, AVX2. Python and PyTorch are used only for training the test models and checking results.
 
@@ -71,7 +71,7 @@ python -m reference.gpt2_convert --model gpt2 --out build/gpt2
 EMBER_GPT2_DIR=build/gpt2 ./build/ember_tests "*published*"
 ```
 
-The GPT-2 text splitting and vocabulary are a separate piece (see the roadmap).
+The GPT-2 text splitting and vocabulary are described under Tokenizer below.
 
 ## Forward pass
 
@@ -165,6 +165,11 @@ vocab 4096, 128-token prompt then 64 decoded tokens; best of 15 runs. Timings on
   `reference/bpe.py` writes. Encoding must give exactly the ids the Python code gives; tests compare against a small committed
   tokenizer with expected ids made by `python3 -m reference.make_tok_golden` (`tests/data/`), against a plain
   rescan-after-every-merge encoder on random merge tables, and, when the reference models exist, the PyTorch-side test vectors.
+  The same class also reads `EMBTOK02`, GPT-2's byte-level BPE (arbitrary token ids from `vocab.json`, GPT-2's pre-tokenizer regex
+  written by hand over UTF-8 with generated Unicode letter/number tables; converter: `python -m reference.gpt2_tokenizer vocab.json merges.txt out.bin`).
+  It is tested against Hugging Face's `GPT2Tokenizer` and the `regex` module on a small GPT-2-style tokenizer trained locally
+  (`tests/data/gpt2_tok_golden.emb`); the published GPT-2 files could not be downloaded in the environment where this was written,
+  so they have not been checked. See `docs/FORMAT.md` and `docs/DECISIONS.md` for the limits (Unicode 15.1 tables, special tokens, invalid UTF-8).
 - **KV cache** (`KVCache`): keys and values of every layer are kept per position, so decoding a token costs one position
   instead of re-running the whole sequence. `forward(ids, cache)` can be called with any split of a sequence (all at once, one
   token at a time, chunks) and `cache.truncate(n)` rewinds; the tests check several splits (whole, 1+15, 15+1, 5+5+6, token by token) against the one-shot call.

@@ -68,7 +68,7 @@ Model Model::from_container(Container c, QuantOptions quant) {
   if (g.dim % g.n_heads != 0 || (!gpt2 && (g.dim / g.n_heads) % 2 != 0))
     throw FormatError("dim must divide into heads with an even head size");
   if (g.max_seq > (1u << 20) || g.max_seq * (g.dim / g.n_heads) > (std::size_t{1} << 26))
-    throw FormatError("max_seq too large for the rotary tables");
+    throw FormatError("max_seq too large for the position tables");
   if (!(g.rope_theta > 1.0f) || !(g.norm_eps >= 0.0f)) throw FormatError("bad rope_theta or norm_eps");
 
   m.tok_emb_ = weight(f, "tok_emb", {g.vocab, g.dim});
@@ -178,7 +178,7 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
     if (id < 0 || static_cast<std::size_t>(id) >= g.vocab) throw std::invalid_argument("token id out of range");
 
   Tensor x({T, D}), h({T, D}), q({T, D}), k({T, D}), v({T, D}), att({T, D}), proj({T, D});
-  Tensor gate({T, g.ffn}), up({T, g.ffn}), down({T, D});
+  Tensor gate({g.arch == Arch::Gpt2 ? 1 : T, g.ffn}), up({T, g.ffn}), down({T, D});
   const auto emit = [&](std::string_view name, const Tensor& t) { if (trace) trace(name, t); };
 
   for (std::size_t t = 0; t < T; ++t)
@@ -280,7 +280,7 @@ Tensor Model::forward_batch(std::span<const BatchItem> items) const {
   }
 
   Tensor x({B, D}), h({B, D}), q({B, D}), k({B, D}), v({B, D}), att({B, D}), proj({B, D});
-  Tensor gate({B, g.ffn}), up({B, g.ffn}), down({B, D});
+  Tensor gate({g.arch == Arch::Gpt2 ? 1 : B, g.ffn}), up({B, g.ffn}), down({B, D});
   for (std::size_t b = 0; b < B; ++b)
     std::memcpy(x.data() + b * D, tok_emb_.data() + static_cast<std::size_t>(items[b].token) * D, D * sizeof(float));
   const bool gpt2 = g.arch == Arch::Gpt2;
