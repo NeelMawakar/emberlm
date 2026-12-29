@@ -16,7 +16,7 @@ void on_signal(int) { g_stop = 1; }
 
 int main(int argc, char** argv) {
   if (argc < 3 || (argc - 3) % 2 != 0) {
-    std::cerr << "usage: ember_server MODEL.emb TOKENIZER.bin [--port N] [--host IP] [--batch N] [--kv-mb N] [--queue N] [--bits 0|8|4] [--threads N]\n";
+    std::cerr << "usage: ember_server MODEL.emb TOKENIZER.bin [--port N] [--host IP] [--batch N] [--kv-mb N] [--queue N] [--bits 0|8|4] [--int-act 0|1] [--threads N]\n";
     return 2;
   }
   try {
@@ -30,6 +30,7 @@ int main(int argc, char** argv) {
       else if (flag == "--kv-mb") cfg.sched.kv_budget_bytes = std::stoul(val) << 20;
       else if (flag == "--queue") cfg.sched.max_queue = std::stoul(val);
       else if (flag == "--bits") quant.bits = std::stoi(val);
+      else if (flag == "--int-act") quant.int_activations = std::stoi(val) != 0;
       else if (flag == "--threads") ember::set_num_threads(std::stoul(val));
       else throw std::invalid_argument("unknown option " + flag);
     }

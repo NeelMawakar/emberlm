@@ -47,6 +47,7 @@ std::size_t Model::weight_bytes() const {
 Model Model::from_container(Container c, QuantOptions quant) {
   if (quant.bits != 0 && quant.bits != 4 && quant.bits != 8) throw std::invalid_argument("quantization bits must be 0, 4 or 8");
   Model m;
+  if (quant.int_activations && quant.bits == 0) throw std::invalid_argument("int_activations needs 8-bit or 4-bit weights");
   m.quant_ = quant;
   m.file_ = std::move(c);
   const Container& f = m.file_;
@@ -81,6 +82,7 @@ Model Model::from_container(Container c, QuantOptions quant) {
     Weight w{weight(f, name, {rows, cols}), {}};
     if (quant.bits != 0) {
       w.q = QMatrix::quantize(w.f.data(), rows, cols, quant.bits, quant.group);
+      w.q.set_int_activations(quant.int_activations);
       w.f = Tensor();  // the float copy is no longer used; its file pages can be dropped
     }
     return w;

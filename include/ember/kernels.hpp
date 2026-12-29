@@ -28,6 +28,19 @@ void matmul_nt_q8(const float* a, const std::int8_t* q, const float* scales, flo
 void matmul_nt_q4(const float* a, const std::uint8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
                   std::size_t k, std::size_t group);
 
+// Integer path (Version 2). Activations are quantized per group of `group` values, with the same absmax rule as
+// the weights: a scale s = max|x| / 127 and integers round(x / s), so an all-zero group gives scale 0.
+// qa is [m, k] int8 and as is [m, k / group] floats. quantize_activations has one implementation (it is not
+// the hot loop), so every integer matmul sees the same bits.
+void quantize_activations(const float* a, std::size_t m, std::size_t k, std::size_t group, std::int8_t* qa, float* as);
+// c[m,n] = sum over groups of (int dot product of the group) * weight scale * activation scale. The integer
+// dot products are exact, and scalar and AVX2 add the groups in the same order, so they agree bit for bit.
+// Quantizes `a` itself, then runs the integer kernel (threaded like the float kernels).
+void matmul_nt_q8_int(const float* a, const std::int8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
+                      std::size_t k, std::size_t group);
+void matmul_nt_q4_int(const float* a, const std::uint8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
+                      std::size_t k, std::size_t group);
+
 // Softmax over each of `rows` rows of length `cols`, in place. Entries equal to
 // -infinity get probability 0; a row whose entries are all -infinity gives NaN.
 void softmax_rows(float* x, std::size_t rows, std::size_t cols);
@@ -50,6 +63,11 @@ void layernorm_rows(const float* x, const float* weight, const float* bias, floa
 void gelu(const float* x, float* out, std::size_t n);
 
 namespace scalar {
+// Integer kernels on activations already quantized by quantize_activations.
+void matmul_nt_q8_int_pre(const std::int8_t* qa, const float* as, const std::int8_t* q, const float* scales, float* c,
+                          std::size_t m, std::size_t n, std::size_t k, std::size_t group);
+void matmul_nt_q4_int_pre(const std::int8_t* qa, const float* as, const std::uint8_t* q, const float* scales, float* c,
+                          std::size_t m, std::size_t n, std::size_t k, std::size_t group);
 void matmul_nt_q8(const float* a, const std::int8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
                   std::size_t k, std::size_t group);
 void matmul_nt_q4(const float* a, const std::uint8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
@@ -67,6 +85,10 @@ void gelu(const float* x, float* out, std::size_t n);
 
 // Only call these when avx2_supported() is true.
 namespace avx2 {
+void matmul_nt_q8_int_pre(const std::int8_t* qa, const float* as, const std::int8_t* q, const float* scales, float* c,
+                          std::size_t m, std::size_t n, std::size_t k, std::size_t group);
+void matmul_nt_q4_int_pre(const std::int8_t* qa, const float* as, const std::uint8_t* q, const float* scales, float* c,
+                          std::size_t m, std::size_t n, std::size_t k, std::size_t group);
 void matmul_nt_q8(const float* a, const std::int8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,
                   std::size_t k, std::size_t group);
 void matmul_nt_q4(const float* a, const std::uint8_t* q, const float* scales, float* c, std::size_t m, std::size_t n,

@@ -39,7 +39,7 @@ std::vector<Summary> interleaved(const std::vector<std::function<double()>>& fns
   return out;
 }
 
-std::vector<std::string> all_sections() { return {"kernels", "kvcache", "quant", "threads", "speculative", "batching"}; }
+std::vector<std::string> all_sections() { return {"kernels", "intkernels", "kvcache", "quant", "threads", "speculative", "batching"}; }
 
 namespace {
 
@@ -127,6 +127,44 @@ void section_kernels(Ctx& c) {
   c.md << "\n";
 }
 
+void section_intkernels(Ctx& c) {
+  c.md << "## Quantized kernels: float activations against int8 activations\n\n"
+          "Same weight matrix as above, quantized, kept in cache. GFLOP/s counts 2*m*n*k for every column, so columns compare speed, not exactness. "
+          "\"float act\" is the version 1 kernel (weights converted to float on the fly); \"int act\" quantizes the activations to int8 per group and uses integer dot products.\n\n";
+  if (!ember::kernels::avx2_supported()) { c.md << "This CPU or build has no AVX2+FMA; section skipped.\n\n"; return; }
+  struct Shape { const char* what; std::size_t m, n, k; };
+  const std::size_t d = c.cfg.dims.dim, f = c.cfg.dims.ffn;
+  const Shape shapes[] = {{"decode (1 row)", 1, f, d}, {"prefill (64 rows)", 64, f, d}};
+  c.md << "| weights | rows | float act, scalar | float act, AVX2 | int act, scalar | int act, AVX2 | int vs float act (AVX2) |\n|---|---|---|---|---|---|---|\n";
+  ember::set_num_threads(1);
+  for (int bits : {8, 4})
+    for (const auto& s : shapes) {
+      std::vector<float> a(s.m * s.k), w(s.n * s.k), cf(s.m * s.n), ci(s.m * s.n);
+      for (std::size_t i = 0; i < a.size(); ++i) a[i] = float((i * 31) % 17) / 17.0f - 0.5f;
+      for (std::size_t i = 0; i < w.size(); ++i) w[i] = float((i * 13) % 19) / 19.0f - 0.5f;
+      const auto q = ember::QMatrix::quantize(w.data(), s.n, s.k, bits, 32);
+      auto qi = q;
+      qi.set_int_activations(true);
+      const double flops = 2.0 * double(s.m) * double(s.n) * double(s.k);
+      const std::size_t reps = std::max<std::size_t>(1, std::size_t(2e8 / flops));
+      auto timed = [&](const ember::QMatrix& mat, bool scalar) { return [&, scalar] {
+        ember::kernels::force_scalar(scalar);
+        auto t0 = Clock::now();
+        for (std::size_t r = 0; r < reps; ++r) mat.matmul(a.data(), cf.data(), s.m);
+        const double g = flops * double(reps) / (ms_since(t0) * 1e6);
+        ember::kernels::force_scalar(false);
+        return g;
+      }; };
+      const auto r = interleaved({timed(q, true), timed(q, false), timed(qi, true), timed(qi, false)}, c.cfg.rounds, 1);
+      ember::kernels::force_scalar(true); qi.matmul(a.data(), cf.data(), s.m);
+      ember::kernels::force_scalar(false); qi.matmul(a.data(), ci.data(), s.m);
+      c.md << "| " << bits << "-bit | " << s.m << " | " << range(r[0], "%.2f") << " | " << range(r[1], "%.2f") << " | " << range(r[2], "%.2f")
+           << " | " << range(r[3], "%.2f") << " | " << fmt("%.2f", r[3].median / r[1].median) << "x |\n";
+      c.check(cf == ci, std::to_string(bits) + "-bit integer kernels: scalar and AVX2 agree exactly (" + s.what + ")");
+    }
+  c.md << "\n";
+}
+
 void section_kvcache(Ctx& c) {
   c.md << "## KV cache: cached against recomputing the whole sequence\n\n";
   const auto m = c.load(c.cfg.dims, 1);
@@ -151,20 +189,21 @@ void section_quant(Ctx& c) {
   c.md << "## Quantization: memory and decode speed\n\n";
   ember::set_num_threads(1);
   std::vector<ember::Model> models;
-  const int bits[] = {0, 8, 4};
-  for (int b : bits) models.push_back(c.load(c.cfg.dims, 1, {b, 32}));
+  const ember::QuantOptions opts[] = {{0, 32, false}, {8, 32, false}, {4, 32, false}, {8, 32, true}, {4, 32, true}};
+  constexpr std::size_t N = 5;
+  for (const auto& o : opts) models.push_back(c.load(c.cfg.dims, 1, o));
   const Tokens p = prompt_ids(c.cfg.prompt, c.cfg.dims.vocab);
-  std::vector<Tokens> out(3);
+  std::vector<Tokens> out(N);
   std::vector<std::function<double()>> fns;
-  for (std::size_t i = 0; i < 3; ++i)
+  for (std::size_t i = 0; i < N; ++i)
     fns.push_back([&, i] { auto t = Clock::now(); out[i] = greedy_cached(models[i], p, c.cfg.decode); return ms_since(t) / double(c.cfg.decode); });
   const auto r = interleaved(fns, c.cfg.rounds, 1);
   c.md << "Weights read per token, and decode time per token including a " << c.cfg.prompt << "-token prompt's prefill amortised over "
        << c.cfg.decode << " tokens (so it overstates decode alone). One thread. \"Agreement\" is the share of greedy tokens equal to the float32 model's on a *random* model, "
           "whose logits are near-ties, so it says little about real quality: perplexity on trained models is measured by `ember_eval` (see Quantization in the README).\n\n"
           "| weights | bytes | vs float32 | ms per token | speedup | agreement with float32 |\n|---|---|---|---|---|---|\n";
-  const char* names[] = {"float32", "8-bit, group 32", "4-bit, group 32"};
-  for (std::size_t i = 0; i < 3; ++i) {
+  const char* names[] = {"float32", "8-bit, group 32", "4-bit, group 32", "8-bit + int8 activations", "4-bit + int8 activations"};
+  for (std::size_t i = 0; i < N; ++i) {
     std::size_t same = 0;
     for (std::size_t t = 0; t < out[0].size(); ++t) same += out[i][t] == out[0][t];
     c.md << "| " << names[i] << " | " << models[i].weight_bytes() << " | " << fmt("%.2f", double(models[i].weight_bytes()) / double(models[0].weight_bytes()))
@@ -299,7 +338,7 @@ void section_batching(Ctx& c) {
 Report run(const Config& cfg, const std::vector<std::string>& sections) {
   struct Restore { std::size_t n = ember::num_threads(); ~Restore() { ember::set_num_threads(n); } } restore;
   Ctx c{cfg, {}, {}, {}, 0};
-  const std::map<std::string, void (*)(Ctx&)> table = {{"kernels", section_kernels}, {"kvcache", section_kvcache}, {"quant", section_quant},
+  const std::map<std::string, void (*)(Ctx&)> table = {{"kernels", section_kernels}, {"intkernels", section_intkernels}, {"kvcache", section_kvcache}, {"quant", section_quant},
                                                       {"threads", section_threads}, {"speculative", section_speculative}, {"batching", section_batching}};
   for (const auto& s : sections) {
     auto it = table.find(s);

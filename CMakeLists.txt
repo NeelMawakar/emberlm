@@ -25,6 +25,8 @@ elseif(NOT EMBER_SANITIZE STREQUAL "")
   message(FATAL_ERROR "EMBER_SANITIZE must be empty, address or thread")
 endif()
 
+# no fused multiply-add contraction in the kernels, so the integer kernels' per-group float step rounds the same in scalar and AVX2 code
+set_source_files_properties(src/kernels_scalar.cpp src/kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 add_library(ember src/version.cpp src/tensor.cpp src/kernels.cpp src/kernels_scalar.cpp src/kernels_avx2.cpp src/container.cpp src/model.cpp src/tokenizer.cpp src/sampler.cpp src/generate.cpp src/speculative.cpp src/quant.cpp src/eval.cpp src/threads.cpp src/scheduler.cpp src/server.cpp)
 target_include_directories(ember PUBLIC include)
 find_package(Threads REQUIRED)

@@ -326,6 +326,77 @@ EMBER_AVX2 void matmul_nt_q4(const float* a, const std::uint8_t* q, const float*
     }
 }
 
+
+// Dot product of 32 int8 pairs as an exact int32 sum, as 8 partial sums. AVX2's multiply-add wants one unsigned
+// operand, so use |w| and give a the sign of w (sign(a, w)): |w| * (a * sgn w) = w * a. Values are at most 127
+// in size, so a pair sum is at most 2 * 127 * 127 = 32258 and never saturates the int16 lanes of maddubs.
+EMBER_AVX2 inline __m256i dot32_i8(__m256i w, __m256i a) {
+  const __m256i p = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(a, w));
+  return _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+}
+EMBER_AVX2 inline std::int32_t hsum_i32(__m256i v) {
+  __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+  s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+  s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+  return _mm_cvtsi128_si32(s);
+}
+// 16 bytes = 32 nibbles (even element in the low half) -> 32 signed int8 in element order, minus the offset 8.
+EMBER_AVX2 inline __m256i unpack_q4_32(const std::uint8_t* p) {
+  const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+  const __m128i mask = _mm_set1_epi8(0x0F);
+  const __m128i lo = _mm_and_si128(b, mask);
+  const __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), mask);
+  const __m256i v = _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+  return _mm256_sub_epi8(v, _mm256_set1_epi8(8));
+}
+
+EMBER_AVX2 void matmul_nt_q8_int_pre(const std::int8_t* qa, const float* as, const std::int8_t* q, const float* scales,
+                                     float* c, std::size_t m, std::size_t n, std::size_t k, std::size_t group) {
+  const std::size_t gpr = k / group;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t j = 0; j < n; ++j) {
+      float acc = 0.0f;
+      for (std::size_t g = 0; g < gpr; ++g) {
+        const std::int8_t* ap = qa + i * k + g * group;
+        const std::int8_t* qp = q + j * k + g * group;
+        __m256i s = _mm256_setzero_si256();
+        std::size_t t = 0;
+        for (; t + 32 <= group; t += 32)
+          s = _mm256_add_epi32(s, dot32_i8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + t)),
+                                           _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ap + t))));
+        std::int32_t r = hsum_i32(s);
+        for (; t < group; ++t) r += std::int32_t(ap[t]) * std::int32_t(qp[t]);
+        acc += static_cast<float>(r) * (scales[j * gpr + g] * as[i * gpr + g]);
+      }
+      c[i * n + j] = acc;
+    }
+}
+
+EMBER_AVX2 void matmul_nt_q4_int_pre(const std::int8_t* qa, const float* as, const std::uint8_t* q, const float* scales,
+                                     float* c, std::size_t m, std::size_t n, std::size_t k, std::size_t group) {
+  const std::size_t gpr = k / group;
+  for (std::size_t i = 0; i < m; ++i)
+    for (std::size_t j = 0; j < n; ++j) {
+      float acc = 0.0f;
+      for (std::size_t g = 0; g < gpr; ++g) {
+        const std::int8_t* ap = qa + i * k + g * group;
+        const std::size_t base = j * k + g * group;  // even
+        __m256i s = _mm256_setzero_si256();
+        std::size_t t = 0;
+        for (; t + 32 <= group; t += 32)
+          s = _mm256_add_epi32(s, dot32_i8(unpack_q4_32(q + (base + t) / 2),
+                                           _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ap + t))));
+        std::int32_t r = hsum_i32(s);
+        for (; t < group; ++t) {
+          const std::size_t idx = base + t;
+          r += std::int32_t(ap[t]) * (((q[idx / 2] >> (idx % 2 == 0 ? 0 : 4)) & 0xF) - 8);
+        }
+        acc += static_cast<float>(r) * (scales[j * gpr + g] * as[i * gpr + g]);
+      }
+      c[i * n + j] = acc;
+    }
+}
+
 }  // namespace ember::kernels::avx2
 
 #else  // not x86-64: the dispatcher never calls these
@@ -333,6 +404,8 @@ EMBER_AVX2 void matmul_nt_q4(const float* a, const std::uint8_t* q, const float*
 namespace ember::kernels::avx2 {
 void matmul_nt_q8(const float*, const std::int8_t*, const float*, float*, std::size_t, std::size_t, std::size_t, std::size_t) {}
 void matmul_nt_q4(const float*, const std::uint8_t*, const float*, float*, std::size_t, std::size_t, std::size_t, std::size_t) {}
+void matmul_nt_q8_int_pre(const std::int8_t*, const float*, const std::int8_t*, const float*, float*, std::size_t, std::size_t, std::size_t, std::size_t) {}
+void matmul_nt_q4_int_pre(const std::int8_t*, const float*, const std::uint8_t*, const float*, float*, std::size_t, std::size_t, std::size_t, std::size_t) {}
 void matmul_nt(const float*, const float*, float*, std::size_t, std::size_t, std::size_t) {}
 void softmax_rows(float*, std::size_t, std::size_t) {}
 void rmsnorm_rows(const float*, const float*, float*, std::size_t, std::size_t, float) {}

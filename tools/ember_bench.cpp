@@ -1,5 +1,5 @@
 // One command that measures the effect of each technique in the engine and writes a Markdown report.
-//   ember_bench [--sections kernels,kvcache,quant,threads,speculative,batching] [--out FILE] [--rounds 5]
+//   ember_bench [--sections kernels,intkernels,kvcache,quant,threads,speculative,batching] [--out FILE] [--rounds 5]
 //               [--dim 512 --layers 6 --heads 8 --ffn 1376 --vocab 4096] [--prompt 64] [--decode 32] [--threads 1,2,4]
 // The report records the command, date, CPU, compiler and build type. Exit status 1 if any correctness check fails.
 #include <chrono>

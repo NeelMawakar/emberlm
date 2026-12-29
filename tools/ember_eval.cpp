@@ -15,7 +15,7 @@
 
 int main(int argc, char** argv) {
   if (argc < 4 || (argc - 4) % 2 != 0) {
-    std::cerr << "usage: ember_eval MODEL.emb TOKENIZER.bin TEXT [--quant 0|8|4] [--group G] [--window W] [--decode N] [--runs R] [--threads N]\n";
+    std::cerr << "usage: ember_eval MODEL.emb TOKENIZER.bin TEXT [--quant 0|8|4] [--int-act 0|1] [--group G] [--window W] [--decode N] [--runs R] [--threads N]\n";
     return 2;
   }
   try {
@@ -25,6 +25,7 @@ int main(int argc, char** argv) {
       const std::string f = argv[i], v = argv[i + 1];
       if (f == "--quant") q.bits = std::stoi(v);
       else if (f == "--group") q.group = std::stoul(v);
+      else if (f == "--int-act") q.int_activations = std::stoi(v) != 0;
       else if (f == "--window") window = std::stoul(v);
       else if (f == "--decode") decode = std::stoul(v);
       else if (f == "--runs") runs = std::stoul(v);
