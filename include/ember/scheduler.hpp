@@ -17,7 +17,9 @@
 #include <stdexcept>
 #include <vector>
 
+#include "ember/kvpool.hpp"
 #include "ember/model.hpp"
+#include "ember/prefix.hpp"
 #include "ember/sampler.hpp"
 
 namespace ember {
@@ -26,8 +28,10 @@ using RequestId = std::uint64_t;
 
 struct SchedulerConfig {
   std::size_t max_batch = 8;             // sequences decoded together in one step
-  std::size_t kv_budget_bytes = 64u << 20;  // total KV cache memory for running sequences
+  std::size_t kv_budget_bytes = 64u << 20;  // total KV cache memory: pages of running sequences plus the prefix index
   std::size_t max_queue = 64;            // waiting requests; submit() throws QueueFull beyond this
+  std::size_t page_size = 16;            // positions per KV page (see kvpool.hpp)
+  bool prefix_sharing = true;            // reuse the KV pages of earlier prompts that start the same way
 };
 
 struct Request {
@@ -61,9 +65,12 @@ struct SchedulerStats {
   std::uint64_t steps = 0;           // calls to step() that did work
   std::uint64_t decode_rows = 0;     // sum over steps of the decode batch size
   std::uint64_t tokens = 0;          // tokens produced
-  std::size_t kv_bytes_in_use = 0;
+  std::size_t kv_bytes_in_use = 0;   // worst-case bytes reserved by running requests (their own pages, not shared ones)
   std::size_t peak_kv_bytes = 0;
   std::size_t running = 0, waiting = 0;
+  std::uint64_t prompt_tokens = 0;      // prompt positions of admitted requests
+  std::uint64_t prefix_hit_tokens = 0;  // of those, positions taken from shared pages instead of being computed
+  std::size_t pool_pages_in_use = 0, prefix_pages = 0;  // pages allocated now; pages the prefix index keeps
 };
 
 class Scheduler {
@@ -87,7 +94,8 @@ class Scheduler {
   bool idle() const { return running_.empty() && waiting_.empty() && pending_.empty(); }
   SchedulerStats stats() const;
 
-  // KV bytes a request with this prompt length and max_new reserves while it runs.
+  // KV bytes a request with this prompt length and max_new reserves while it runs, in whole pages and not counting
+  // pages it may share with an earlier prompt.
   std::size_t kv_bytes_for(std::size_t prompt_len, std::size_t max_new) const;
 
  private:
@@ -96,20 +104,26 @@ class Scheduler {
     Request req;
     std::unique_ptr<KVCache> cache;
     Sampler sampler;
-    std::size_t produced = 0, reserved = 0;
+    std::size_t produced = 0, reserved = 0;      // reserved: bytes of pages this request may still need to allocate
+    std::size_t reserved_pages = 0, matched_pages = 0;
     std::int32_t last = -1;  // the token to feed next
     Seq(RequestId i, Request r) : id(i), req(std::move(r)), sampler(req.sampling) {}
   };
   const Model& model_;
   SchedulerConfig cfg_;
+  std::shared_ptr<KVPool> pool_;  // declared before the index and the sequences: they hold pages and must go first
+  PrefixIndex index_;
   RequestId next_id_ = 1;
   std::deque<std::unique_ptr<Seq>> waiting_;
   std::vector<std::unique_ptr<Seq>> running_;
   std::vector<Event> pending_;  // cancellation events waiting for the next step
   std::uint64_t steps_ = 0, rows_ = 0, tokens_ = 0;
   std::size_t in_use_ = 0, peak_ = 0;
+  std::uint64_t prompt_tokens_ = 0, hit_tokens_ = 0;
 
   // Records the sampled token; returns true if the sequence is finished (reason set in `out`).
+  std::size_t pages_for(std::size_t positions) const;
+  std::size_t outstanding_pages() const;  // pages running requests may still allocate
   bool emit(Seq& s, std::int32_t tok, std::vector<Event>& out);
 };
 

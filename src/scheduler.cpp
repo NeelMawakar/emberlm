@@ -4,16 +4,31 @@
 
 namespace ember {
 
-Scheduler::Scheduler(const Model& model, SchedulerConfig cfg) : model_(model), cfg_(cfg) {
+Scheduler::Scheduler(const Model& model, SchedulerConfig cfg)
+    : model_(model), cfg_(cfg),
+      pool_(std::make_shared<KVPool>(model.config().n_layers, model.config().n_heads, model.config().head_dim(),
+                                     cfg.page_size == 0 ? 1 : cfg.page_size,
+                                     cfg.page_size == 0 ? 0 : cfg.kv_budget_bytes / (2 * model.config().n_layers * model.config().n_heads * cfg.page_size * model.config().head_dim() * sizeof(float)))),
+      index_(*pool_) {
   if (cfg_.max_batch == 0) throw std::invalid_argument("max_batch must be at least 1");
-  if (cfg_.kv_budget_bytes < kv_bytes_for(1, 1)) throw std::invalid_argument("kv budget too small for any request");
+  if (cfg_.page_size == 0) throw std::invalid_argument("page_size must be at least 1");
+  if (pool_->max_pages() == 0) throw std::invalid_argument("kv budget too small for any request");
+}
+
+std::size_t Scheduler::pages_for(std::size_t positions) const {
+  return (positions + cfg_.page_size - 1) / cfg_.page_size;
 }
 
 std::size_t Scheduler::kv_bytes_for(std::size_t prompt_len, std::size_t max_new) const {
   const Config& c = model_.config();
   // The last generated token is never fed back, so prompt + max_new - 1 positions are stored.
-  const std::size_t cap = std::min(c.max_seq, prompt_len + max_new - 1);
-  return 2 * c.n_layers * c.n_heads * cap * c.head_dim() * sizeof(float);
+  return pages_for(std::min(c.max_seq, prompt_len + max_new - 1)) * pool_->page_bytes();
+}
+
+std::size_t Scheduler::outstanding_pages() const {
+  std::size_t n = 0;
+  for (const auto& s : running_) n += s->reserved_pages - (s->cache->pages().size() - s->matched_pages);
+  return n;
 }
 
 RequestId Scheduler::submit(Request r) {
@@ -24,7 +39,7 @@ RequestId Scheduler::submit(Request r) {
   if (r.max_new == 0) throw std::invalid_argument("max_new must be at least 1");
   Sampler probe(r.sampling);  // validates the sampler config
   (void)probe;
-  if (kv_bytes_for(r.prompt.size(), r.max_new) > cfg_.kv_budget_bytes) throw TooLarge();
+  if (pages_for(std::min(c.max_seq, r.prompt.size() + r.max_new - 1)) > pool_->max_pages()) throw TooLarge();
   if (waiting_.size() >= cfg_.max_queue) throw QueueFull();
   const RequestId id = next_id_++;
   waiting_.push_back(std::make_unique<Seq>(id, std::move(r)));
@@ -88,24 +103,43 @@ bool Scheduler::step(std::vector<Event>& out) {
 
   // Admit the oldest waiting request if there is a batch slot and memory for it. Strictly first come
   // first served: if the head does not fit, nothing behind it jumps ahead (no starvation of big requests).
+  //
+  // Memory rule: every page a running request may still allocate (its worst case minus what it holds) is promised to it,
+  // so decoding never runs out of pages. Pages that only the prefix index holds are not promised to anyone and are
+  // dropped, oldest first, when a newcomer needs the room.
   if (!waiting_.empty() && running_.size() < cfg_.max_batch) {
     Seq& head = *waiting_.front();
-    const std::size_t need = kv_bytes_for(head.req.prompt.size(), head.req.max_new);
-    if (in_use_ + need <= cfg_.kv_budget_bytes) {
+    const std::size_t plen = head.req.prompt.size();
+    const std::size_t cap = std::min(model_.config().max_seq, plen + head.req.max_new - 1);
+    // At least the last prompt token is always computed (its logits start the reply), so share at most (plen-1)/page pages.
+    const std::vector<int> shared = cfg_.prefix_sharing ? index_.match(head.req.prompt, (plen - 1) / cfg_.page_size) : std::vector<int>{};
+    const std::size_t need = pages_for(cap) - shared.size();
+    auto cache = std::make_unique<KVCache>(model_.config(), cap, pool_);
+    cache->adopt_prefix(shared);  // retained now, so the pages we are about to use cannot be evicted below
+    const std::size_t outstanding = outstanding_pages();
+    const std::size_t pinned = pool_->pages_in_use() - index_.evictable_pages();
+    if (pinned + outstanding + need <= pool_->max_pages()) {
+      while (pool_->free_pages() < outstanding + need)
+        if (!index_.evict_one()) throw std::logic_error("scheduler: page accounting is inconsistent");
       std::unique_ptr<Seq> s = std::move(waiting_.front());
       waiting_.pop_front();
-      s->reserved = need;
-      in_use_ += need;
+      s->cache = std::move(cache);
+      s->reserved_pages = need;
+      s->matched_pages = shared.size();
+      s->reserved = need * pool_->page_bytes();
+      in_use_ += s->reserved;
       peak_ = std::max(peak_, in_use_);
-      const std::size_t cap = std::min(model_.config().max_seq, s->req.prompt.size() + s->req.max_new - 1);
-      s->cache = std::make_unique<KVCache>(model_.config(), cap);
       Tensor logits;
       try {
-        logits = model_.forward(s->req.prompt, *s->cache);  // prefill
+        const std::size_t done = shared.size() * cfg_.page_size;  // positions already in the cache
+        logits = model_.forward(std::span<const std::int32_t>(s->req.prompt).subspan(done), *s->cache);  // prefill
       } catch (...) {
-        in_use_ -= need;  // do not leak the reservation of a request that cannot start
+        in_use_ -= s->reserved;  // do not leak the reservation of a request that cannot start
         throw;
       }
+      prompt_tokens_ += plen;
+      hit_tokens_ += shared.size() * cfg_.page_size;
+      if (cfg_.prefix_sharing) index_.insert(s->req.prompt, s->cache->pages());
       const std::size_t V = model_.config().vocab;
       const std::int32_t tok = s->sampler.sample({logits.data() + (logits.dim(0) - 1) * V, V});
       ++steps_;
@@ -117,7 +151,7 @@ bool Scheduler::step(std::vector<Event>& out) {
 }
 
 SchedulerStats Scheduler::stats() const {
-  return {steps_, rows_, tokens_, in_use_, peak_, running_.size(), waiting_.size()};
+  return {steps_, rows_, tokens_, in_use_, peak_, running_.size(), waiting_.size(), prompt_tokens_, hit_tokens_, pool_->pages_in_use(), index_.pages()};
 }
 
 }  // namespace ember

@@ -218,7 +218,7 @@ TEST_CASE("queue limit and oversize requests") {
   std::vector<Event> ev;
   s.step(ev);  // one moves to running, one slot frees
   CHECK_NOTHROW(s.submit({{1}, 4, {}}));
-  Scheduler tiny(m, {1, Scheduler(m, {1, 1u << 20, 1}).kv_bytes_for(1, 1) * 3, 4});
+  Scheduler tiny(m, {1, Scheduler(m, {1, 1u << 20, 1, 2}).kv_bytes_for(1, 1) * 3, 4, 2});  // three pages of two positions
   CHECK_THROWS_AS(tiny.submit({ids(10, 1), 5, {}}), TooLarge);
   CHECK_THROWS_AS(Scheduler(m, {0, 1u << 20, 1}), std::invalid_argument);
   CHECK_THROWS_AS(Scheduler(m, {1, 10, 1}), std::invalid_argument);

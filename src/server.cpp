@@ -483,7 +483,11 @@ void Server::handle(Conn& c) {
       return reply_json(fd, 200, "{\"steps\":" + std::to_string(s.steps) + ",\"decode_rows\":" + std::to_string(s.decode_rows) +
                                      ",\"tokens\":" + std::to_string(s.tokens) + ",\"kv_bytes_in_use\":" + std::to_string(s.kv_bytes_in_use) +
                                      ",\"peak_kv_bytes\":" + std::to_string(s.peak_kv_bytes) + ",\"running\":" + std::to_string(s.running) +
-                                     ",\"waiting\":" + std::to_string(s.waiting) + "}");
+                                     ",\"waiting\":" + std::to_string(s.waiting) +
+                                     ",\"prompt_tokens\":" + std::to_string(s.prompt_tokens) +
+                                     ",\"prefix_hit_tokens\":" + std::to_string(s.prefix_hit_tokens) +
+                                     ",\"kv_pages_in_use\":" + std::to_string(s.pool_pages_in_use) +
+                                     ",\"prefix_pages\":" + std::to_string(s.prefix_pages) + "}");
     }
     if (req.path != "/v1/generate") return reply_error(fd, 404, "unknown path");
     if (req.method != "POST") return reply_error(fd, 405, "use POST");
