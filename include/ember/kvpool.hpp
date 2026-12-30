@@ -26,6 +26,9 @@ class KVPool {
   KVPool(std::size_t n_layers, std::size_t n_heads, std::size_t head_dim, std::size_t page_size, std::size_t max_pages = 0);
 
   std::size_t page_size() const { return page_size_; }
+  std::size_t layers() const { return layers_; }
+  std::size_t heads() const { return heads_; }
+  std::size_t head_dim() const { return hd_; }
   std::size_t page_bytes() const { return 2 * floats_per_half_ * sizeof(float); }
   std::size_t max_pages() const { return max_pages_; }
   std::size_t pages_in_use() const { return in_use_; }

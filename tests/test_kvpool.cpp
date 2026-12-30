@@ -407,3 +407,10 @@ TEST_CASE("scheduler rejects a zero page size and a budget below one page") {
   CHECK_THROWS_AS(Scheduler(m, {1, 1u << 20, 4, 0, true}), std::invalid_argument);
   CHECK_THROWS_AS(Scheduler(m, {1, 100, 4, 4, true}), std::invalid_argument);
 }
+
+TEST_CASE("a cache refuses a pool of the wrong shape") {
+  const Model m = paged_model();
+  const Config& c = m.config();
+  CHECK_THROWS_AS(KVCache(c, 0, std::make_shared<KVPool>(c.n_layers + 1, c.n_heads, c.head_dim(), 4)), std::invalid_argument);
+  CHECK_THROWS_AS(KVCache(c, 0, std::make_shared<KVPool>(c.n_layers, c.n_heads, c.head_dim() + 1, 4)), std::invalid_argument);
+}

@@ -183,6 +183,8 @@ KVCache::KVCache(const Config& cfg, std::size_t capacity, std::shared_ptr<KVPool
     : cfg_(cfg), cap_(capacity == 0 ? cfg.max_seq : capacity), pool_(std::move(pool)) {
   if (cap_ > cfg.max_seq) throw std::invalid_argument("cache capacity exceeds max_seq");
   if (!pool_) pool_ = std::make_shared<KVPool>(cfg.n_layers, cfg.n_heads, cfg.head_dim(), kDefaultPageSize);
+  if (pool_->layers() != cfg.n_layers || pool_->heads() != cfg.n_heads || pool_->head_dim() != cfg.head_dim())
+    throw std::invalid_argument("pool was made for a different model");
 }
 
 KVCache::~KVCache() {
