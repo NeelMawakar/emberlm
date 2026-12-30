@@ -53,6 +53,12 @@ bool Scheduler::cancel(RequestId id) {
       pending_.push_back({id, -1, FinishReason::Cancelled});
       return true;
     }
+  if (prefilling_ && prefilling_->id == id) {
+    in_use_ -= prefilling_->reserved;
+    prefilling_.reset();
+    pending_.push_back({id, -1, FinishReason::Cancelled});
+    return true;
+  }
   for (auto it = running_.begin(); it != running_.end(); ++it)
     if ((*it)->id == id) {
       in_use_ -= (*it)->reserved;
@@ -107,7 +113,7 @@ bool Scheduler::step(std::vector<Event>& out) {
   // Memory rule: every page a running request may still allocate (its worst case minus what it holds) is promised to it,
   // so decoding never runs out of pages. Pages that only the prefix index holds are not promised to anyone and are
   // dropped, oldest first, when a newcomer needs the room.
-  if (!waiting_.empty() && running_.size() < cfg_.max_batch) {
+  if (!prefilling_ && !waiting_.empty() && running_.size() < cfg_.max_batch) {
     Seq& head = *waiting_.front();
     const std::size_t plen = head.req.prompt.size();
     const std::size_t cap = std::min(model_.config().max_seq, plen + head.req.max_new - 1);
@@ -121,37 +127,52 @@ bool Scheduler::step(std::vector<Event>& out) {
     if (pinned + outstanding + need <= pool_->max_pages()) {
       while (pool_->free_pages() < outstanding + need)
         if (!index_.evict_one()) throw std::logic_error("scheduler: page accounting is inconsistent");
-      std::unique_ptr<Seq> s = std::move(waiting_.front());
+      prefilling_ = std::move(waiting_.front());
       waiting_.pop_front();
-      s->cache = std::move(cache);
-      s->reserved_pages = need;
-      s->matched_pages = shared.size();
-      s->reserved = need * pool_->page_bytes();
-      in_use_ += s->reserved;
+      prefilling_->cache = std::move(cache);
+      prefilling_->reserved_pages = need;
+      prefilling_->matched_pages = shared.size();
+      prefilling_->reserved = need * pool_->page_bytes();
+      prefilling_->done = shared.size() * cfg_.page_size;  // positions already in the cache
+      in_use_ += prefilling_->reserved;
       peak_ = std::max(peak_, in_use_);
-      Tensor logits;
-      try {
-        const std::size_t done = shared.size() * cfg_.page_size;  // positions already in the cache
-        logits = model_.forward(std::span<const std::int32_t>(s->req.prompt).subspan(done), *s->cache);  // prefill
-      } catch (...) {
-        in_use_ -= s->reserved;  // do not leak the reservation of a request that cannot start
-        throw;
-      }
-      prompt_tokens_ += plen;
-      hit_tokens_ += shared.size() * cfg_.page_size;
-      if (cfg_.prefix_sharing) index_.insert(s->req.prompt, s->cache->pages());
-      const std::size_t V = model_.config().vocab;
-      const std::int32_t tok = s->sampler.sample({logits.data() + (logits.dim(0) - 1) * V, V});
-      ++steps_;
-      if (emit(*s, tok, out)) in_use_ -= s->reserved;
-      else running_.push_back(std::move(s));
     }
   }
-  return had_pending || out.size() != before;
+
+  // Prefill: one chunk of the admitted prompt per step. Only the last chunk's logits are used.
+  bool did_prefill = false;
+  if (prefilling_) {
+    Seq& s = *prefilling_;
+    const std::size_t plen = s.req.prompt.size();
+    const std::size_t n = cfg_.prefill_chunk == 0 ? plen - s.done : std::min(cfg_.prefill_chunk, plen - s.done);
+    Tensor logits;
+    try {
+      logits = model_.forward(std::span<const std::int32_t>(s.req.prompt).subspan(s.done, n), *s.cache);
+    } catch (...) {
+      in_use_ -= s.reserved;  // do not leak the reservation of a request that cannot start
+      prefilling_.reset();
+      throw;
+    }
+    s.done += n;
+    ++chunks_;
+    ++steps_;
+    did_prefill = true;
+    if (s.done == plen) {
+      prompt_tokens_ += plen;  // counted once the prompt is fully computed, so cancelled prefills do not inflate hit rates
+      hit_tokens_ += s.matched_pages * cfg_.page_size;
+      std::unique_ptr<Seq> seq = std::move(prefilling_);
+      if (cfg_.prefix_sharing) index_.insert(seq->req.prompt, seq->cache->pages());
+      const std::size_t V = model_.config().vocab;
+      const std::int32_t tok = seq->sampler.sample({logits.data() + (logits.dim(0) - 1) * V, V});
+      if (emit(*seq, tok, out)) in_use_ -= seq->reserved;
+      else running_.push_back(std::move(seq));
+    }
+  }
+  return had_pending || did_prefill || out.size() != before;
 }
 
 SchedulerStats Scheduler::stats() const {
-  return {steps_, rows_, tokens_, in_use_, peak_, running_.size(), waiting_.size(), prompt_tokens_, hit_tokens_, pool_->pages_in_use(), index_.pages()};
+  return {steps_, rows_, tokens_, in_use_, peak_, running_.size(), waiting_.size(), prompt_tokens_, hit_tokens_, pool_->pages_in_use(), index_.pages(), chunks_, prefilling_ ? std::size_t(1) : 0};
 }
 
 }  // namespace ember

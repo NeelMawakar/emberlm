@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
       else if (flag == "--host") cfg.host = val;
       else if (flag == "--batch") cfg.sched.max_batch = std::stoul(val);
       else if (flag == "--kv-mb") cfg.sched.kv_budget_bytes = std::stoul(val) << 20;
+      else if (flag == "--prefill-chunk") cfg.sched.prefill_chunk = std::stoul(val);
       else if (flag == "--queue") cfg.sched.max_queue = std::stoul(val);
       else if (flag == "--bits") quant.bits = std::stoi(val);
       else if (flag == "--int-act") quant.int_activations = std::stoi(val) != 0;

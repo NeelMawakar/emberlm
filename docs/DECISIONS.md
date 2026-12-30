@@ -237,3 +237,15 @@ still means the sum of those promises. Eviction scans all trie nodes (O(nodes));
 
 At least the last prompt token is always recomputed: the model must produce its logits to sample the first reply token, and the cache
 stores keys and values, not logits. A prefix hit therefore never covers a whole prompt that is an exact multiple of the page size.
+
+## Chunked prefill: one prompt at a time, after the decode, reservation taken at admission
+`prefill_chunk` positions of one prompt are computed per step, after the running sequences have decoded their token for that step
+(decode first, as before, so no due token waits behind the chunk). Only one prompt is in flight: two would double the per-step delay and
+a second admission adds nothing while the first is still occupying the step. The request takes its batch slot and its full page
+reservation when admitted, not when its last chunk finishes, because it already holds pages, and delaying the reservation could let
+decoding sequences consume pages the partly computed prompt still needs. The price is that a long prompt blocks later arrivals' admission for
+its whole prefill (first come, first served is kept). The prompt enters the prefix index only when complete, so a half-computed prompt is
+never shared. Chunking changes only how many positions go into each `forward` call; attention over the cache is position by position,
+so tokens are identical (tested for chunk sizes 1, 2, 3, 5, 16 and 100 with prompts up to 15 tokens). Trade-off, measured: a chunk lowers the worst stall of running requests 1.7x to 8x
+but raises the long prompt's own time to first token (+38% at chunk 16 clearly; +10% to +12% at chunks 48 and 96 is within noise) and the typical (95th percentile) step delay, since each step during
+the prefill now does extra work. A small chunk is not free: the benchmark shows 58 ms (chunk 16) and 128 ms (chunk 48) p95 against 14 ms.

@@ -23,7 +23,7 @@ Target: December 31. Version 1 measured several techniques that did not pay off.
 - [x] **Integer kernels.** Quantized activations and integer dot products, with scalar and AVX2 versions tested against each other. In version 1, 4-bit weights ran at 0.73x the speed of full precision; profile first, then report the new figure either way.
 - [x] **Quantized file format.** Memory-mapped 8-bit and 4-bit weights, so memory use really falls. Versioned and checksummed; corrupt files are rejected, with fuzz tests.
 - [x] **Paged KV cache with shared prefixes.** Fixed-size pages, reference counts and copy-on-write, so requests with the same opening reuse work. Output must be identical with sharing on or off.
-- [ ] **Chunked prompt processing.** Split long prompts across steps so that they do not stall other requests. Measure time to first token and the delay between tokens under mixed load.
+- [x] **Chunked prompt processing.** Split long prompts across steps so that they do not stall other requests. Measure time to first token and the delay between tokens under mixed load.
 - [ ] **Speculative sampling.** The rejection rule for temperature and top-p sampling, with statistical tests that the output distribution is unchanged.
 - [ ] **Structured output.** Compile a subset of JSON Schema to an automaton and mask tokens so that every finished reply is valid. Measure the cost per token.
 

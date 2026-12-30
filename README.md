@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: a paged KV cache with shared prompt prefixes, GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below), integer kernels (int8 activations with integer dot products, `--int-act 1`) and a memory-mapped, checksummed quantized file format (`ember_quantize`). [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: a paged KV cache with shared prompt prefixes, GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below), integer kernels (int8 activations with integer dot products, `--int-act 1`) and a memory-mapped, checksummed quantized file format (`ember_quantize`) and chunked prompt processing (`--prefill-chunk`). [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -162,10 +162,27 @@ depend on model quality.
 
 `Model::forward_batch` decodes one token for each of several sequences with one matrix multiply per weight, and
 `ember::Scheduler` (`include/ember/scheduler.hpp`) uses it to serve many requests at once: every step it decodes all running
-requests, lets finished or cancelled ones leave and admits waiting ones (one prefill per step) while keeping total KV cache
+requests, lets finished or cancelled ones leave and admits waiting ones (one prefill, or one chunk of it, per step) while keeping total KV cache
 memory under a configured budget. It does no I/O; the HTTP server on top of it is the next change. Tests check that batched
 output equals running each request alone token for token (greedy and seeded sampling, any batch size), that cancelling frees memory
 at once, and that the memory budget is never exceeded. Trade-offs are in docs/DECISIONS.md.
+
+### Chunked prompt processing
+
+With `SchedulerConfig::prefill_chunk = N` (`--prefill-chunk N` on `ember_server`; 0, the default, computes a whole prompt in one step) an
+admitted prompt is fed to the model N positions per step, after that step's decode. Running requests are therefore delayed by one chunk per
+step instead of by the whole prompt. The partly computed request already holds its reservation and its batch slot, it can be cancelled
+at any point, and it enters the prefix index only once complete. Only one prompt is prefilled at a time. Tests check that tokens are identical
+for chunk sizes 1, 2, 3, 5, 16 and 100 (prompts up to 15 tokens) with prefix sharing on and off, that running requests produce a token in every step during a chunked prefill, that a
+long prompt needs exactly ceil(prompt / chunk) steps, and cancellation in the middle of a prefill, the batch limit, and a tight memory budget with chunking.
+
+Measured (`ember_bench --sections chunking`, 4 vCPU shared VM, 2026-12-30, [bench/results/2026-12-30-chunked-prefill.md](bench/results/2026-12-30-chunked-prefill.md)):
+three requests are decoding (the first has 4 tokens) when a 192-token prompt arrives (random 84 MB model, one thread, medians of 7 rounds).
+The longest pause in the running requests' token stream falls from 466 ms (whole prompt) to 59 ms (chunk 16), 140 ms (chunk 48) and 267 ms (chunk 96);
+the cost is the long prompt's time to first token, 466 ms to 645 ms (chunk 16), 523 ms and 511 ms. Total time for the run did not change measurably
+(1104 to 1141 ms against 1120 ms; the ranges overlap). Chunk 16 and 48 also raise the 95th-percentile delay (58 and 128 ms against 14 ms),
+because every step during the prefill is slower; chunking trades a rare long stall for many medium ones. Run-to-run spread on this VM was large
+(maxima up to 2x the medians), so only the stall figures, which differ by 1.7x to 8x, are claimed. Not measured: other models, several threads, the HTTP path.
 
 ### Paged KV cache and shared prefixes
 
@@ -190,11 +207,11 @@ position 0, there is no sharing of a common middle; sharing is per model and per
 control promises each running request the pages it may still need, so a request can wait even when shared pages would make it
 cheaper than its worst case. The speed benefit has **not been measured** here: the reference models need Python and PyTorch, which this
 build environment did not have, so no timing is claimed; the tests count reused positions instead. `/stats` reports
-`prompt_tokens`, `prefix_hit_tokens`, `kv_pages_in_use` and `prefix_pages`. `SchedulerConfig::page_size` and `prefix_sharing` control it.
+`prompt_tokens`, `prefix_hit_tokens`, `kv_pages_in_use` and `prefix_pages`, and `prefill_chunks`. `SchedulerConfig::page_size` and `prefix_sharing` control it.
 
 ## Server
 
-`ember_server MODEL.emb TOKENIZER.bin [--port 8080] [--batch 8] [--kv-mb 64] [--queue 64] [--bits 0|8|4] [--threads N]` serves the
+`ember_server MODEL.emb TOKENIZER.bin [--port 8080] [--batch 8] [--kv-mb 64] [--queue 64] [--prefill-chunk 0] [--bits 0|8|4] [--threads N]` serves the
 scheduler over HTTP/1.1 (POSIX sockets, tested on Linux only, no dependencies, plain HTTP only: bind to localhost or put a proxy in front, there is no authentication).
 One engine thread runs the scheduler; each connection has a thread that forwards its tokens as server-sent events.
 
@@ -359,7 +376,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ./build/ember_bench --out bench/results/my-run.md          # about 5 minutes on 4 vCPUs; --sections kvcache,quant,... runs some; --rounds N sets repeats
 ```
 
-Sections: scalar against AVX2 matmul (GFLOP/s), cached against uncached decoding, 8-bit and 4-bit weights, thread scaling, speculative decoding
+Sections: scalar against AVX2 matmul (GFLOP/s), chunked prefill under mixed load (`chunking`, see above), cached against uncached decoding, 8-bit and 4-bit weights, thread scaling, speculative decoding
 (three drafts, three values of k), and continuous batching against one request after another. Configurations are interleaved within each
 round (A B C, A B C, ...) so that drift on a shared machine hits all of them, and every figure is the median of the rounds with the min to max range beside it.
 **Every section also checks correctness and the command exits with status 1 if a check fails:** AVX2 and scalar results agree, cached and uncached tokens are identical,

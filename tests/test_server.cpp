@@ -107,6 +107,7 @@ TEST_CASE("health, stats and error statuses") {
   Fixture f;
   CHECK(status_of(request(f.port(), "GET /health HTTP/1.1\r\n\r\n")) == 200);
   CHECK(body_of(request(f.port(), "GET /stats HTTP/1.1\r\n\r\n")).find("\"kv_bytes_in_use\":0") != std::string::npos);
+  CHECK(body_of(request(f.port(), "GET /stats HTTP/1.1\r\n\r\n")).find("\"prefill_chunks\":0") != std::string::npos);
   CHECK(status_of(request(f.port(), "GET /nope HTTP/1.1\r\n\r\n")) == 404);
   CHECK(status_of(request(f.port(), "GET /v1/generate HTTP/1.1\r\n\r\n")) == 405);
   CHECK(status_of(request(f.port(), "POST /health HTTP/1.1\r\nContent-Length: 0\r\n\r\n")) == 405);

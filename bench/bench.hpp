@@ -19,6 +19,8 @@ struct Config {
   std::vector<std::size_t> spec_k = {1, 2, 4};
   std::size_t requests = 16, request_prompt = 16, request_new = 32;  // batching section
   std::vector<std::size_t> batch_sizes = {1, 4, 8};
+  std::size_t long_prompt = 192, runners = 3, runner_new = 48;  // chunking section: a long prompt arrives while `runners` requests decode
+  std::vector<std::size_t> chunk_sizes = {0, 16, 48, 96};          // prefill chunk sizes to compare (0 = whole prompt in one step)
 };
 
 // Median, min and max of repeated measurements.
@@ -35,7 +37,7 @@ struct Report {
   bool ok() const { return failed_checks.empty(); }
 };
 
-// Sections: "kernels", "kvcache", "quant", "threads", "speculative", "batching".
+// Sections: "kernels", "kvcache", "quant", "threads", "speculative", "batching", "chunking".
 std::vector<std::string> all_sections();
 Report run(const Config& cfg, const std::vector<std::string>& sections);
 

@@ -32,6 +32,7 @@ struct SchedulerConfig {
   std::size_t max_queue = 64;            // waiting requests; submit() throws QueueFull beyond this
   std::size_t page_size = 16;            // positions per KV page (see kvpool.hpp)
   bool prefix_sharing = true;            // reuse the KV pages of earlier prompts that start the same way
+  std::size_t prefill_chunk = 0;         // prompt positions computed per step; 0 = the whole prompt in one step
 };
 
 struct Request {
@@ -71,6 +72,8 @@ struct SchedulerStats {
   std::uint64_t prompt_tokens = 0;      // prompt positions of admitted requests
   std::uint64_t prefix_hit_tokens = 0;  // of those, positions taken from shared pages instead of being computed
   std::size_t pool_pages_in_use = 0, prefix_pages = 0;  // pages allocated now; pages the prefix index keeps
+  std::uint64_t prefill_chunks = 0;     // calls of the model to compute prompt positions
+  std::size_t prefilling = 0;           // 1 while a prompt is partly computed
 };
 
 class Scheduler {
@@ -86,12 +89,15 @@ class Scheduler {
   // Returns false if the id is unknown or already finished.
   bool cancel(RequestId id);
 
-  // Runs one iteration: admits waiting requests (at most one prefill per step, so a long prompt
-  // cannot stall everyone's decoding for long), decodes one token for every running sequence, and
-  // appends the resulting events to `out`. Returns false when there was nothing to do.
+  // Runs one iteration: decodes one token for every running sequence, then admits a waiting request
+  // or advances the one being prefilled by at most `prefill_chunk` prompt positions (the whole prompt
+  // if that is 0), and appends the resulting events to `out`. With chunking, a long prompt costs the
+  // running sequences one chunk of delay per step instead of the whole prompt at once; its own first
+  // token appears after ceil((prompt - shared prefix) / chunk) steps once admitted. Returns false when there was nothing to do
+  // (computing a chunk of a prompt counts as work).
   bool step(std::vector<Event>& out);
 
-  bool idle() const { return running_.empty() && waiting_.empty() && pending_.empty(); }
+  bool idle() const { return running_.empty() && waiting_.empty() && pending_.empty() && !prefilling_; }
   SchedulerStats stats() const;
 
   // KV bytes a request with this prompt length and max_new reserves while it runs, in whole pages and not counting
@@ -107,6 +113,7 @@ class Scheduler {
     std::size_t produced = 0, reserved = 0;      // reserved: bytes of pages this request may still need to allocate
     std::size_t reserved_pages = 0, matched_pages = 0;
     std::int32_t last = -1;  // the token to feed next
+    std::size_t done = 0;    // prompt positions already in the cache (shared or computed)
     Seq(RequestId i, Request r) : id(i), req(std::move(r)), sampler(req.sampling) {}
   };
   const Model& model_;
@@ -116,10 +123,11 @@ class Scheduler {
   RequestId next_id_ = 1;
   std::deque<std::unique_ptr<Seq>> waiting_;
   std::vector<std::unique_ptr<Seq>> running_;
+  std::unique_ptr<Seq> prefilling_;  // admitted, prompt partly computed; counts toward max_batch and holds its reservation
   std::vector<Event> pending_;  // cancellation events waiting for the next step
   std::uint64_t steps_ = 0, rows_ = 0, tokens_ = 0;
   std::size_t in_use_ = 0, peak_ = 0;
-  std::uint64_t prompt_tokens_ = 0, hit_tokens_ = 0;
+  std::uint64_t prompt_tokens_ = 0, hit_tokens_ = 0, chunks_ = 0;
 
   // Records the sampled token; returns true if the sequence is finished (reason set in `out`).
   std::size_t pages_for(std::size_t positions) const;

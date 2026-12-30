@@ -39,7 +39,7 @@ std::vector<Summary> interleaved(const std::vector<std::function<double()>>& fns
   return out;
 }
 
-std::vector<std::string> all_sections() { return {"kernels", "intkernels", "kvcache", "quant", "threads", "speculative", "batching"}; }
+std::vector<std::string> all_sections() { return {"kernels", "intkernels", "kvcache", "quant", "threads", "speculative", "batching", "chunking"}; }
 
 namespace {
 
@@ -333,13 +333,80 @@ void section_batching(Ctx& c) {
   c.md << "\n";
 }
 
+// A long prompt arrives while short requests are decoding. For each prefill chunk size: the longest and the 95th-percentile
+// delay between consecutive tokens of the running requests from the moment the prompt arrives, and the long request's time to first token.
+void section_chunking(Ctx& c) {
+  c.md << "## Chunked prompt processing: a long prompt arriving in the middle of decoding\n\n";
+  ember::set_num_threads(1);
+  const auto m = c.load(c.cfg.dims, 1);
+  const std::size_t R = c.cfg.runners, L = c.cfg.long_prompt, nn = c.cfg.runner_new, warm = 4;
+  if (L + 2 > c.cfg.dims.max_seq || 8 + nn > c.cfg.dims.max_seq) throw std::invalid_argument("chunking prompts must fit in max_seq");
+  if (nn <= warm + 2) throw std::invalid_argument("runner_new is too small");
+  struct Row { double worst = 0, p95 = 0, ttft = 0, total = 0; };
+  std::vector<Tokens> reference;
+  std::vector<bool> same(c.cfg.chunk_sizes.size(), true);
+  auto serve = [&](std::size_t chunk, std::size_t j) {
+    ember::SchedulerConfig sc; sc.max_batch = R + 1; sc.max_queue = R + 1; sc.kv_budget_bytes = std::size_t(1) << 30;
+    sc.prefill_chunk = chunk; sc.prefix_sharing = false;
+    ember::Scheduler s(m, sc);
+    std::map<ember::RequestId, std::size_t> idx;
+    for (std::size_t i = 0; i < R; ++i) { ember::Request rq; rq.prompt = prompt_ids(8, c.cfg.dims.vocab, i + 1); rq.max_new = nn; idx[s.submit(rq)] = i; }
+    ember::Request big; big.prompt = prompt_ids(L, c.cfg.dims.vocab, 99); big.max_new = 2;
+    std::vector<Tokens> out(R + 1);
+    std::vector<double> gaps;
+    std::vector<ember::Event> ev;
+    std::vector<double> last(R, 0);
+    bool submitted = false;
+    double t_submit = 0, ttft = 0;
+    const auto t0 = Clock::now();
+    while (!s.idle()) {
+      ev.clear(); s.step(ev);
+      const double now = ms_since(t0);
+      for (auto& e : ev) {
+        if (e.reason != ember::FinishReason::None) continue;
+        const std::size_t i = idx.at(e.id);
+        out[i].push_back(e.token);
+        if (i < R) { if (submitted && last[i] > 0) gaps.push_back(now - last[i]); last[i] = now; }
+        else if (ttft == 0) ttft = now - t_submit;
+      }
+      if (!submitted && out[0].size() >= warm) {  // runners are decoding: the long prompt arrives now
+        submitted = true; t_submit = ms_since(t0); idx[s.submit(big)] = R;
+        for (auto& l : last) l = t_submit;
+      }
+    }
+    if (j == 0 && reference.empty()) reference = out;
+    same[j] = same[j] && out == reference;
+    std::sort(gaps.begin(), gaps.end());
+    return Row{gaps.empty() ? 0 : gaps.back(), gaps.empty() ? 0 : gaps[std::min(gaps.size() - 1, std::size_t(0.95 * double(gaps.size())))], ttft, ms_since(t0)};
+  };
+  const std::size_t K = c.cfg.chunk_sizes.size();
+  std::vector<std::vector<double>> worst(K), p95(K), ttft(K), total(K);
+  for (std::size_t r = 0; r < c.cfg.rounds + 1; ++r)  // round 0 is a warm-up
+    for (std::size_t j = 0; j < K; ++j) {
+      const Row row = serve(c.cfg.chunk_sizes[j], j);
+      if (r == 0) continue;
+      worst[j].push_back(row.worst); p95[j].push_back(row.p95); ttft[j].push_back(row.ttft); total[j].push_back(row.total);
+    }
+  c.md << R << " requests (8-token prompts, " << nn << " greedy tokens) are decoding; after the first has " << warm << " tokens a " << L << "-token prompt (2 new tokens) arrives, one thread. "
+          "Delay between tokens is measured for the running requests from the moment the long prompt arrives; "
+          "time to first token is the long request's (median, min to max over rounds, milliseconds).\n\n"
+          "| prefill chunk | worst delay between tokens | 95th percentile delay | time to first token (long prompt) | whole run |\n|---|---|---|---|---|\n";
+  for (std::size_t j = 0; j < K; ++j) {
+    const std::size_t ch = c.cfg.chunk_sizes[j];
+    c.md << "| " << (ch == 0 ? std::string("whole prompt") : std::to_string(ch)) << " | " << range(summarize(worst[j]), "%.1f") << " | " << range(summarize(p95[j]), "%.1f")
+         << " | " << range(summarize(ttft[j]), "%.1f") << " | " << range(summarize(total[j]), "%.0f") << " |\n";
+    c.check(same[j], "tokens of every request are identical with prefill chunk " + (ch == 0 ? std::string("0 (whole prompt)") : std::to_string(ch)) + " and with the whole prompt in one step");
+  }
+  c.md << "\n";
+}
+
 }  // namespace
 
 Report run(const Config& cfg, const std::vector<std::string>& sections) {
   struct Restore { std::size_t n = ember::num_threads(); ~Restore() { ember::set_num_threads(n); } } restore;
   Ctx c{cfg, {}, {}, {}, 0};
   const std::map<std::string, void (*)(Ctx&)> table = {{"kernels", section_kernels}, {"intkernels", section_intkernels}, {"kvcache", section_kvcache}, {"quant", section_quant},
-                                                      {"threads", section_threads}, {"speculative", section_speculative}, {"batching", section_batching}};
+                                                      {"threads", section_threads}, {"speculative", section_speculative}, {"batching", section_batching}, {"chunking", section_chunking}};
   for (const auto& s : sections) {
     auto it = table.find(s);
     if (it == table.end()) throw std::invalid_argument("unknown section " + s);
