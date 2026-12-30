@@ -9,7 +9,7 @@
 
 ## Chunked prompt processing: a long prompt arriving in the middle of decoding
 
-3 requests (8-token prompts, 48 greedy tokens) are decoding; after 4 tokens each a 192-token prompt (2 new tokens) arrives, one thread. Delay between tokens is measured for the running requests from the moment the long prompt arrives; time to first token is the long request's (median, min to max over rounds, milliseconds).
+3 requests (8-token prompts, 48 greedy tokens) are decoding; after the first has 4 tokens a 192-token prompt (2 new tokens) arrives, one thread. Delay between tokens is measured for the running requests from the moment the long prompt arrives; time to first token is the long request's (median, min to max over rounds, milliseconds).
 
 | prefill chunk | worst delay between tokens | 95th percentile delay | time to first token (long prompt) | whole run |
 |---|---|---|---|---|

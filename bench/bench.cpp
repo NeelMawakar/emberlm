@@ -387,7 +387,7 @@ void section_chunking(Ctx& c) {
       if (r == 0) continue;
       worst[j].push_back(row.worst); p95[j].push_back(row.p95); ttft[j].push_back(row.ttft); total[j].push_back(row.total);
     }
-  c.md << R << " requests (8-token prompts, " << nn << " greedy tokens) are decoding; after " << warm << " tokens each a " << L << "-token prompt (2 new tokens) arrives, one thread. "
+  c.md << R << " requests (8-token prompts, " << nn << " greedy tokens) are decoding; after the first has " << warm << " tokens a " << L << "-token prompt (2 new tokens) arrives, one thread. "
           "Delay between tokens is measured for the running requests from the moment the long prompt arrives; "
           "time to first token is the long request's (median, min to max over rounds, milliseconds).\n\n"
           "| prefill chunk | worst delay between tokens | 95th percentile delay | time to first token (long prompt) | whole run |\n|---|---|---|---|---|\n";

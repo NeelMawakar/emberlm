@@ -246,6 +246,6 @@ reservation when admitted, not when its last chunk finishes, because it already 
 decoding sequences consume pages the partly computed prompt still needs. The price is that a long prompt blocks later arrivals' admission for
 its whole prefill (first come, first served is kept). The prompt enters the prefix index only when complete, so a half-computed prompt is
 never shared. Chunking changes only how many positions go into each `forward` call; attention over the cache is position by position,
-so tokens are identical (tested for chunk sizes 1 to 100). Trade-off, measured: a chunk lowers the worst stall of running requests 1.7x to 8x
-but raises the long prompt's own time to first token by 10% to 40% and the typical (95th percentile) step delay, since each step during
-the prefill now does extra work. A small chunk is not free: the benchmark section shows chunk 16 with the highest p95.
+so tokens are identical (tested for chunk sizes 1, 2, 3, 5, 16 and 100 with prompts up to 15 tokens). Trade-off, measured: a chunk lowers the worst stall of running requests 1.7x to 8x
+but raises the long prompt's own time to first token (+38% at chunk 16 clearly; +10% to +12% at chunks 48 and 96 is within noise) and the typical (95th percentile) step delay, since each step during
+the prefill now does extra work. A small chunk is not free: the benchmark shows 58 ms (chunk 16) and 128 ms (chunk 48) p95 against 14 ms.

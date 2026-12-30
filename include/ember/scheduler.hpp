@@ -93,7 +93,8 @@ class Scheduler {
   // or advances the one being prefilled by at most `prefill_chunk` prompt positions (the whole prompt
   // if that is 0), and appends the resulting events to `out`. With chunking, a long prompt costs the
   // running sequences one chunk of delay per step instead of the whole prompt at once; its own first
-  // token appears after ceil(prompt / chunk) steps. Returns false when there was nothing to do.
+  // token appears after ceil((prompt - shared prefix) / chunk) steps once admitted. Returns false when there was nothing to do
+  // (computing a chunk of a prompt counts as work).
   bool step(std::vector<Event>& out);
 
   bool idle() const { return running_.empty() && waiting_.empty() && pending_.empty() && !prefilling_; }

@@ -305,9 +305,11 @@ TEST_CASE("cancelling a request in the middle of its prefill frees its memory") 
   Scheduler s(m, cfg);
   std::vector<Event> ev;
   const RequestId id = s.submit({ids(14, 4), 2, {}});
-  s.step(ev);
+  CHECK(s.step(ev));  // a non-final chunk is work even though it emits no event
+  CHECK(ev.empty());
   REQUIRE(s.stats().prefilling == 1);
   CHECK(s.stats().kv_bytes_in_use > 0);
+  CHECK(s.stats().prompt_tokens == 0);  // not counted until fully computed
   CHECK_FALSE(s.idle());
   CHECK(s.cancel(id));
   CHECK_FALSE(s.cancel(id));
@@ -324,7 +326,7 @@ TEST_CASE("cancelling a request in the middle of its prefill frees its memory") 
   CHECK(drain(s).at(next).tokens.size() == 3);
 }
 
-TEST_CASE("a prompt being prefilled counts toward the batch limit and the memory budget") {
+TEST_CASE("a prompt being prefilled counts toward the batch limit, and a tight budget is respected with chunking") {
   const Model m = small_model();
   SchedulerConfig cfg{1, 8u << 20, 16};
   cfg.prefill_chunk = 2;

@@ -28,7 +28,6 @@ std::size_t Scheduler::kv_bytes_for(std::size_t prompt_len, std::size_t max_new)
 std::size_t Scheduler::outstanding_pages() const {
   std::size_t n = 0;
   for (const auto& s : running_) n += s->reserved_pages - (s->cache->pages().size() - s->matched_pages);
-  if (prefilling_) n += prefilling_->reserved_pages - (prefilling_->cache->pages().size() - prefilling_->matched_pages);
   return n;
 }
 
@@ -137,12 +136,11 @@ bool Scheduler::step(std::vector<Event>& out) {
       prefilling_->done = shared.size() * cfg_.page_size;  // positions already in the cache
       in_use_ += prefilling_->reserved;
       peak_ = std::max(peak_, in_use_);
-      prompt_tokens_ += plen;
-      hit_tokens_ += prefilling_->done;
     }
   }
 
   // Prefill: one chunk of the admitted prompt per step. Only the last chunk's logits are used.
+  bool did_prefill = false;
   if (prefilling_) {
     Seq& s = *prefilling_;
     const std::size_t plen = s.req.prompt.size();
@@ -158,7 +156,10 @@ bool Scheduler::step(std::vector<Event>& out) {
     s.done += n;
     ++chunks_;
     ++steps_;
+    did_prefill = true;
     if (s.done == plen) {
+      prompt_tokens_ += plen;  // counted once the prompt is fully computed, so cancelled prefills do not inflate hit rates
+      hit_tokens_ += s.matched_pages * cfg_.page_size;
       std::unique_ptr<Seq> seq = std::move(prefilling_);
       if (cfg_.prefix_sharing) index_.insert(seq->req.prompt, seq->cache->pages());
       const std::size_t V = model_.config().vocab;
@@ -167,7 +168,7 @@ bool Scheduler::step(std::vector<Event>& out) {
       else running_.push_back(std::move(seq));
     }
   }
-  return had_pending || out.size() != before;
+  return had_pending || did_prefill || out.size() != before;
 }
 
 SchedulerStats Scheduler::stats() const {

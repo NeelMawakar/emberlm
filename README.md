@@ -173,11 +173,11 @@ With `SchedulerConfig::prefill_chunk = N` (`--prefill-chunk N` on `ember_server`
 admitted prompt is fed to the model N positions per step, after that step's decode. Running requests are therefore delayed by one chunk per
 step instead of by the whole prompt. The partly computed request already holds its reservation and its batch slot, it can be cancelled
 at any point, and it enters the prefix index only once complete. Only one prompt is prefilled at a time. Tests check that tokens are identical
-for chunk sizes 1 to 100 with prefix sharing on and off, that running requests produce a token in every step during a chunked prefill, that a
-long prompt needs exactly ceil(prompt / chunk) steps, and cancellation, batch-limit and memory-budget behaviour in the middle of a prefill.
+for chunk sizes 1, 2, 3, 5, 16 and 100 (prompts up to 15 tokens) with prefix sharing on and off, that running requests produce a token in every step during a chunked prefill, that a
+long prompt needs exactly ceil(prompt / chunk) steps, and cancellation in the middle of a prefill, the batch limit, and a tight memory budget with chunking.
 
 Measured (`ember_bench --sections chunking`, 4 vCPU shared VM, 2026-12-30, [bench/results/2026-12-30-chunked-prefill.md](bench/results/2026-12-30-chunked-prefill.md)):
-three requests are decoding when a 192-token prompt arrives (random 84 MB model, one thread, medians of 7 rounds).
+three requests are decoding (the first has 4 tokens) when a 192-token prompt arrives (random 84 MB model, one thread, medians of 7 rounds).
 The longest pause in the running requests' token stream falls from 466 ms (whole prompt) to 59 ms (chunk 16), 140 ms (chunk 48) and 267 ms (chunk 96);
 the cost is the long prompt's time to first token, 466 ms to 645 ms (chunk 16), 523 ms and 511 ms. Total time for the run did not change measurably
 (1104 to 1141 ms against 1120 ms; the ranges overlap). Chunk 16 and 48 also raise the 95th-percentile delay (58 and 128 ms against 14 ms),
