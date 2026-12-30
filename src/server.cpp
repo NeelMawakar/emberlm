@@ -487,7 +487,8 @@ void Server::handle(Conn& c) {
                                      ",\"prompt_tokens\":" + std::to_string(s.prompt_tokens) +
                                      ",\"prefix_hit_tokens\":" + std::to_string(s.prefix_hit_tokens) +
                                      ",\"kv_pages_in_use\":" + std::to_string(s.pool_pages_in_use) +
-                                     ",\"prefix_pages\":" + std::to_string(s.prefix_pages) + "}");
+                                     ",\"prefix_pages\":" + std::to_string(s.prefix_pages) +
+                                     ",\"prefill_chunks\":" + std::to_string(s.prefill_chunks) + "}");
     }
     if (req.path != "/v1/generate") return reply_error(fd, 404, "unknown path");
     if (req.method != "POST") return reply_error(fd, 405, "use POST");
