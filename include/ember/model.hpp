@@ -7,12 +7,14 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "ember/container.hpp"
+#include "ember/kvpool.hpp"
 #include "ember/qformat.hpp"
 #include "ember/quant.hpp"
 #include "ember/tensor.hpp"
@@ -33,22 +35,44 @@ struct Config {
 using Trace = std::function<void(std::string_view name, const Tensor& value)>;
 
 // The keys and values of every layer for the positions processed so far, so a new token
-// attends to earlier ones without recomputing them. Layout per layer: [head][position][head_dim].
-// A cache is tied to the config it was made for and is not thread safe.
+// attends to earlier ones without recomputing them. They live in fixed-size pages of a KVPool (kvpool.hpp) found through
+// a page table, so memory grows with the sequence and whole pages can be shared between caches (see fork() and
+// adopt_prefix()). A page that more than one cache holds is copied before it is written (copy-on-write), so sharing never
+// changes a result. Without a pool argument a cache owns a private one. A cache is tied to the config it was made for and is
+// not thread safe; caches that share a pool must be used from one thread at a time.
 class KVCache {
  public:
-  explicit KVCache(const Config& cfg, std::size_t capacity = 0);  // 0 means cfg.max_seq
+  static constexpr std::size_t kDefaultPageSize = 16;
+  explicit KVCache(const Config& cfg, std::size_t capacity = 0, std::shared_ptr<KVPool> pool = nullptr);  // 0 means cfg.max_seq
+  ~KVCache();
+  KVCache(const KVCache&) = delete;
+  KVCache& operator=(const KVCache&) = delete;
+  KVCache(KVCache&&) noexcept = default;
+  KVCache& operator=(KVCache&&) noexcept;
   std::size_t length() const { return len_; }
   std::size_t capacity() const { return cap_; }
-  void clear() { len_ = 0; }
+  std::size_t page_size() const { return pool_->page_size(); }
+  const std::vector<int>& pages() const { return table_; }
+  // Forget everything; pages are returned to the pool.
+  void clear() { truncate(0); }
   // Forget everything after the first n positions (n <= length()); used to undo rejected guesses.
   void truncate(std::size_t n);
+  // A new cache with the same contents that shares every page with this one (no copying until either side writes).
+  KVCache fork() const;
+  // Only for an empty cache: take shared ownership of already computed full pages as the first positions
+  // (length becomes pages.size() * page_size()). Throws std::invalid_argument if not empty or too long.
+  void adopt_prefix(const std::vector<int>& pages);
 
  private:
   friend class Model;
+  void prepare_write(std::size_t start, std::size_t count);  // allocate missing pages and un-share the ones to be written
+  float* kslot(std::size_t layer, std::size_t head, std::size_t pos) const;
+  float* vslot(std::size_t layer, std::size_t head, std::size_t pos) const;
   Config cfg_;
   std::size_t cap_ = 0, len_ = 0;
-  std::vector<float> k_, v_;  // [layer][head][cap][head_dim]
+  std::shared_ptr<KVPool> pool_;
+  std::vector<int> table_;  // page ids, position p is in table_[p / page_size]
+  void drop_pages_from(std::size_t first);
 };
 
 // How the big per-layer weight matrices (wq wk wv wo w_gate w_up w_down) are held in memory.

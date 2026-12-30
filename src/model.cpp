@@ -179,17 +179,103 @@ void Model::feed_forward(const Layer& L, const float* h, float* out, std::size_t
   }
 }
 
-KVCache::KVCache(const Config& cfg, std::size_t capacity) : cfg_(cfg), cap_(capacity == 0 ? cfg.max_seq : capacity) {
+KVCache::KVCache(const Config& cfg, std::size_t capacity, std::shared_ptr<KVPool> pool)
+    : cfg_(cfg), cap_(capacity == 0 ? cfg.max_seq : capacity), pool_(std::move(pool)) {
   if (cap_ > cfg.max_seq) throw std::invalid_argument("cache capacity exceeds max_seq");
-  const std::size_t n = cfg.n_layers * cfg.n_heads * cap_ * cfg.head_dim();
-  k_.assign(n, 0.0f);
-  v_.assign(n, 0.0f);
+  if (!pool_) pool_ = std::make_shared<KVPool>(cfg.n_layers, cfg.n_heads, cfg.head_dim(), kDefaultPageSize);
+}
+
+KVCache::~KVCache() {
+  if (pool_) drop_pages_from(0);
+}
+
+KVCache& KVCache::operator=(KVCache&& o) noexcept {
+  if (this != &o) {
+    if (pool_) drop_pages_from(0);
+    cfg_ = o.cfg_, cap_ = o.cap_, len_ = o.len_, pool_ = std::move(o.pool_), table_ = std::move(o.table_);
+    o.table_.clear();
+    o.len_ = 0;
+  }
+  return *this;
+}
+
+void KVCache::drop_pages_from(std::size_t first) {
+  while (table_.size() > first) {
+    pool_->release(table_.back());
+    table_.pop_back();
+  }
 }
 
 void KVCache::truncate(std::size_t n) {
   if (n > len_) throw std::invalid_argument("cannot truncate a cache beyond its length");
   len_ = n;
+  const std::size_t P = pool_->page_size();
+  drop_pages_from((n + P - 1) / P);
 }
+
+KVCache KVCache::fork() const {
+  KVCache c(cfg_, cap_, pool_);
+  for (int p : table_) {
+    pool_->retain(p);
+    c.table_.push_back(p);
+  }
+  c.len_ = len_;
+  return c;
+}
+
+void KVCache::adopt_prefix(const std::vector<int>& pages) {
+  const std::size_t P = pool_->page_size();
+  if (len_ != 0 || !table_.empty()) throw std::invalid_argument("adopt_prefix needs an empty cache");
+  if (pages.size() * P > cap_) throw std::invalid_argument("prefix is longer than the cache capacity");
+  for (int p : pages) {
+    pool_->retain(p);
+    table_.push_back(p);
+  }
+  len_ = pages.size() * P;
+}
+
+void KVCache::prepare_write(std::size_t start, std::size_t count) {
+  const std::size_t P = pool_->page_size();
+  for (std::size_t pg = start / P; pg <= (start + count - 1) / P; ++pg) {
+    if (pg == table_.size()) {
+      table_.push_back(pool_->alloc());
+    } else if (pool_->refs(table_[pg]) > 1) {  // copy-on-write: another cache or the prefix index still reads this page
+      const int fresh = pool_->copy(table_[pg]);
+      pool_->release(table_[pg]);
+      table_[pg] = fresh;
+    }
+  }
+}
+
+float* KVCache::kslot(std::size_t layer, std::size_t head, std::size_t pos) const {
+  const std::size_t P = pool_->page_size();
+  return pool_->k(table_[pos / P], layer, head) + (pos % P) * cfg_.head_dim();
+}
+float* KVCache::vslot(std::size_t layer, std::size_t head, std::size_t pos) const {
+  const std::size_t P = pool_->page_size();
+  return pool_->v(table_[pos / P], layer, head) + (pos % P) * cfg_.head_dim();
+}
+
+namespace {
+// Causal attention of one query row over the first n cached positions of (layer, head): scores, softmax, weighted sum of
+// values, written to out[hd]. Keys are read one page at a time (each page is contiguous), so the arithmetic per position
+// is the same as for one contiguous block.
+void attend(const KVPool& pool, const std::vector<int>& table, std::size_t layer, std::size_t head, const float* q, std::size_t n,
+            std::size_t hd, float scale, std::vector<float>& scores, float* out) {
+  const std::size_t P = pool.page_size();
+  scores.resize(n);
+  for (std::size_t pg = 0; pg * P < n; ++pg)
+    kernels::matmul_nt(q, pool.k(table[pg], layer, head), scores.data() + pg * P, 1, std::min(P, n - pg * P), hd);
+  for (std::size_t j = 0; j < n; ++j) scores[j] *= scale;
+  kernels::softmax_rows(scores.data(), 1, n);
+  std::fill(out, out + hd, 0.0f);
+  for (std::size_t j = 0; j < n; ++j) {
+    const float p = scores[j];
+    const float* vr = pool.v(table[j / P], layer, head) + (j % P) * hd;
+    for (std::size_t d = 0; d < hd; ++d) out[d] += p * vr[d];
+  }
+}
+}  // namespace
 
 Tensor Model::forward(std::span<const std::int32_t> ids, const Trace& trace) const {
   if (ids.empty() || ids.size() > cfg_.max_seq) throw std::invalid_argument("sequence length must be in 1..max_seq");
@@ -206,6 +292,7 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
   if (T == 0 || T > cap - start) throw std::invalid_argument("sequence does not fit in the cache");
   for (auto id : ids)
     if (id < 0 || static_cast<std::size_t>(id) >= g.vocab) throw std::invalid_argument("token id out of range");
+  cache.prepare_write(start, T);  // pages for the new positions; the length is committed only at the end
 
   Tensor x({T, D}), h({T, D}), q({T, D}), k({T, D}), v({T, D}), att({T, D}), proj({T, D});
   Tensor gate({g.arch == Arch::Gpt2 ? 1 : T, g.ffn}), up({T, g.ffn}), down({T, D});
@@ -246,32 +333,21 @@ Tensor Model::forward(std::span<const std::int32_t> ids, KVCache& cache, const T
       rope(q.data());
       rope(k.data());
     }
-    // append this layer's new keys and values to the cache, head-major
-    float* const kc = cache.k_.data() + li * H * cap * hd;
-    float* const vc = cache.v_.data() + li * H * cap * hd;
+    // append this layer's new keys and values to the cache (pages were made writable above)
     for (std::size_t hh = 0; hh < H; ++hh)
       for (std::size_t t = 0; t < T; ++t) {
-        std::memcpy(&kc[(hh * cap + start + t) * hd], k.data() + t * D + hh * hd, hd * sizeof(float));
-        std::memcpy(&vc[(hh * cap + start + t) * hd], v.data() + t * D + hh * hd, hd * sizeof(float));
+        std::memcpy(cache.kslot(li, hh, start + t), k.data() + t * D + hh * hd, hd * sizeof(float));
+        std::memcpy(cache.vslot(li, hh, start + t), v.data() + t * D + hh * hd, hd * sizeof(float));
       }
 
     // causal attention: the query at position start + t sees keys 0..start + t, so the softmax row has start + t + 1 entries
     // Every (head, position) pair is independent and writes its own slice of `att`, so they split across threads.
     parallel_for(H * T, 1, [&](std::size_t lo, std::size_t hi) {
-      std::vector<float> scores(start + T);
+      std::vector<float> scores;
       for (std::size_t idx = lo; idx < hi; ++idx) {
         const std::size_t hh = idx / T, t = idx % T;
-        const std::size_t n = start + t + 1;
-        kernels::matmul_nt(q.data() + t * D + hh * hd, &kc[hh * cap * hd], scores.data(), 1, n, hd);
-        for (std::size_t j = 0; j < n; ++j) scores[j] *= scale;
-        kernels::softmax_rows(scores.data(), 1, n);
-        float* out = att.data() + t * D + hh * hd;
-        std::fill(out, out + hd, 0.0f);
-        for (std::size_t j = 0; j < n; ++j) {
-          const float p = scores[j];
-          const float* vr = &vc[(hh * cap + j) * hd];
-          for (std::size_t d = 0; d < hd; ++d) out[d] += p * vr[d];
-        }
+        attend(*cache.pool_, cache.table_, li, hh, q.data() + t * D + hh * hd, start + t + 1, hd, scale, scores,
+               att.data() + t * D + hh * hd);
       }
     });
     project(L.wo, L.bo, att.data(), proj.data(), T, D, D);
@@ -308,6 +384,7 @@ Tensor Model::forward_batch(std::span<const BatchItem> items) const {
     for (std::size_t j = 0; j < i; ++j)
       if (items[j].cache == it.cache) throw std::invalid_argument("the same cache appears twice");
   }
+  for (const BatchItem& it : items) it.cache->prepare_write(it.cache->len_, 1);
 
   Tensor x({B, D}), h({B, D}), q({B, D}), k({B, D}), v({B, D}), att({B, D}), proj({B, D});
   Tensor gate({g.arch == Arch::Gpt2 ? 1 : B, g.ffn}), up({B, g.ffn}), down({B, D});
@@ -339,10 +416,9 @@ Tensor Model::forward_batch(std::span<const BatchItem> items) const {
           }
         }
       KVCache& kv = *items[b].cache;
-      const std::size_t cap = kv.cap_;
       for (std::size_t hh = 0; hh < H; ++hh) {
-        std::memcpy(&kv.k_[((li * H + hh) * cap + pos) * hd], k.data() + b * D + hh * hd, hd * sizeof(float));
-        std::memcpy(&kv.v_[((li * H + hh) * cap + pos) * hd], v.data() + b * D + hh * hd, hd * sizeof(float));
+        std::memcpy(kv.kslot(li, hh, pos), k.data() + b * D + hh * hd, hd * sizeof(float));
+        std::memcpy(kv.vslot(li, hh, pos), v.data() + b * D + hh * hd, hd * sizeof(float));
       }
     }
     parallel_for(H * B, 1, [&](std::size_t lo, std::size_t hi) {
@@ -350,20 +426,8 @@ Tensor Model::forward_batch(std::span<const BatchItem> items) const {
       for (std::size_t idx = lo; idx < hi; ++idx) {
         const std::size_t hh = idx / B, b = idx % B;
         const KVCache& kv = *items[b].cache;
-        const std::size_t cap = kv.cap_, n = kv.len_ + 1;
-        const float* kc = &kv.k_[(li * H + hh) * cap * hd];
-        const float* vc = &kv.v_[(li * H + hh) * cap * hd];
-        scores.resize(n);
-        kernels::matmul_nt(q.data() + b * D + hh * hd, kc, scores.data(), 1, n, hd);
-        for (std::size_t j = 0; j < n; ++j) scores[j] *= scale;
-        kernels::softmax_rows(scores.data(), 1, n);
-        float* out = att.data() + b * D + hh * hd;
-        std::fill(out, out + hd, 0.0f);
-        for (std::size_t j = 0; j < n; ++j) {
-          const float p = scores[j];
-          const float* vr = vc + j * hd;
-          for (std::size_t d = 0; d < hd; ++d) out[d] += p * vr[d];
-        }
+        attend(*kv.pool_, kv.table_, li, hh, q.data() + b * D + hh * hd, kv.len_ + 1, hd, scale, scores,
+               att.data() + b * D + hh * hd);
       }
     });
     project(L.wo, L.bo, att.data(), proj.data(), B, D, D);
