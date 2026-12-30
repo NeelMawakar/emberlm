@@ -57,6 +57,7 @@ class Container {
   double meta_f64(const std::string& key) const;         // an integer value is accepted too
 
   std::vector<std::string> tensor_names() const;
+  const std::map<std::string, std::variant<std::int64_t, double>>& metadata() const { return meta_; }
 
  private:
   void parse_header(std::span<const std::byte> bytes);

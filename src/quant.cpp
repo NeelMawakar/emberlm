@@ -40,27 +40,39 @@ QMatrix QMatrix::quantize(const float* w, std::size_t rows, std::size_t cols, in
   return m;
 }
 
+QMatrix QMatrix::view(const std::uint8_t* q, const float* scales, std::size_t rows, std::size_t cols, int bits,
+                      std::size_t group) {
+  if (bits != 8 && bits != 4) throw std::invalid_argument("bits must be 8 or 4");
+  if (rows == 0 || cols == 0 || group == 0 || group % 2 != 0 || cols % group != 0 || !q || !scales)
+    throw std::invalid_argument("cols must be a positive multiple of an even group size");
+  QMatrix m;
+  m.rows_ = rows; m.cols_ = cols; m.group_ = group; m.bits_ = bits;
+  m.qp_ = q;
+  m.sp_ = scales;
+  return m;
+}
+
 void QMatrix::dequantize(float* out) const {
   const std::size_t gpr = cols_ / group_;
   for (std::size_t r = 0; r < rows_; ++r)
     for (std::size_t c = 0; c < cols_; ++c) {
       const std::size_t idx = r * cols_ + c;
       int q;
-      if (bits_ == 8) q = static_cast<std::int8_t>(q_[idx]);
-      else q = static_cast<int>((q_[idx / 2] >> (idx % 2 == 0 ? 0 : 4)) & 0xF) - 8;
-      out[idx] = static_cast<float>(q) * scales_[r * gpr + c / group_];
+      if (bits_ == 8) q = static_cast<std::int8_t>(q_data()[idx]);
+      else q = static_cast<int>((q_data()[idx / 2] >> (idx % 2 == 0 ? 0 : 4)) & 0xF) - 8;
+      out[idx] = static_cast<float>(q) * scales()[r * gpr + c / group_];
     }
 }
 
 void QMatrix::matmul(const float* a, float* c, std::size_t m) const {
   if (empty()) throw std::logic_error("empty QMatrix");
   if (int_act_) {
-    if (bits_ == 8) kernels::matmul_nt_q8_int(a, reinterpret_cast<const std::int8_t*>(q_.data()), scales_.data(), c, m, rows_, cols_, group_);
-    else kernels::matmul_nt_q4_int(a, q_.data(), scales_.data(), c, m, rows_, cols_, group_);
+    if (bits_ == 8) kernels::matmul_nt_q8_int(a, reinterpret_cast<const std::int8_t*>(q_data()), scales(), c, m, rows_, cols_, group_);
+    else kernels::matmul_nt_q4_int(a, q_data(), scales(), c, m, rows_, cols_, group_);
     return;
   }
-  if (bits_ == 8) kernels::matmul_nt_q8(a, reinterpret_cast<const std::int8_t*>(q_.data()), scales_.data(), c, m, rows_, cols_, group_);
-  else kernels::matmul_nt_q4(a, q_.data(), scales_.data(), c, m, rows_, cols_, group_);
+  if (bits_ == 8) kernels::matmul_nt_q8(a, reinterpret_cast<const std::int8_t*>(q_data()), scales(), c, m, rows_, cols_, group_);
+  else kernels::matmul_nt_q4(a, q_data(), scales(), c, m, rows_, cols_, group_);
 }
 
 }  // namespace ember
