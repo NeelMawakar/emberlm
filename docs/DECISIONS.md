@@ -203,3 +203,16 @@ Buffers are thread-local and reused, so a matmul does not allocate after the fir
 
 Trade-off: this adds rounding error to every product (kept optional, off by default) in exchange for 1.4x to 1.6x kernel
 throughput here. Quality on trained models is not measured (see README).
+
+## Quantized file format: reuse the container, checksum per tensor, map and use in place
+A quantized model is the existing tensor container with `NAME.q` / `NAME.s` tensors and CRC-32 entries in the metadata, rather than a
+second file format. Reasons: the reader, its bounds checks and its fuzz tests already exist; Python tools can read the file; the
+codes sit on 64-byte boundaries, so the kernels read them straight from the mapping (`QMatrix::view`, no copy). Memory then really
+falls: loading the same weights by quantizing at load time touches the whole f32 file and holds a quantized copy next to it.
+Checksums are per tensor instead of one for the whole file so a message can name the damaged tensor, and so a future
+partial loader could check only what it uses. CRC-32 detects accidental damage (truncated downloads, flipped bits), not tampering:
+anyone who can edit the file can recompute it; a signature or a hash obtained separately would be needed for that, and is out of scope.
+Verification reads the whole file, which is a real cost on a large model (`--verify 0` skips it and keeps loading lazy). Trade-offs: the header
+is not covered by a checksum (a container header cannot hold its own CRC without a layout change, and a damaged header almost always
+fails the structural checks); the group size is a property of the file, so `QuantOptions::group` is ignored for it; embeddings and
+norms stay f32 (the embedding table is also the output layer, and quantizing it changes quality more than the matrices do).

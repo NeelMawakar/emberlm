@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below) and integer kernels (int8 activations with integer dot products, `--int-act 1`). [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below), integer kernels (int8 activations with integer dot products, `--int-act 1`) and a memory-mapped, checksummed quantized file format (`ember_quantize`). [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -38,6 +38,40 @@ ctest --test-dir build --output-on-failure
 
 Sanitizer builds: add `-DEMBER_SANITIZE=address` (AddressSanitizer + UBSan) or `-DEMBER_SANITIZE=thread`.
 CI runs all three. Design notes are in [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Quantized files
+
+```
+./build/ember_quantize model.emb model.embq --bits 4          # about a second for a 438 MB model
+./build/ember_eval model.embq tokenizer.bin text.txt          # bits and group come from the file; --verify 0 skips the checksums
+```
+
+A `.embq` file holds the 8- or 4-bit codes and scales of every big matrix (layout in [docs/FORMAT.md](docs/FORMAT.md)) next to the
+float embedding table and norms. The model uses the codes straight from the memory map, so nothing is quantized or copied at
+start-up, and the logits are identical to quantizing at load time (a test compares them bit for bit, with and without integer activations).
+Every tensor carries a CRC-32; a truncated or damaged file, a bad scale, an 8-bit code of -128 or an unknown version is
+rejected with a `FormatError`. Tests cut a file at every length, flip every byte of every tensor, and apply 4000 random
+damages per bit width (run under AddressSanitizer in CI). The CRC detects accidents, not tampering, and the header and padding are not covered (see FORMAT.md).
+
+Measured memory, with a **randomly initialised** model (d=1024, 8 layers, 16 heads, ffn 2752, vocab 8192; 438 MB as float32; the speed and
+memory of a model do not depend on its weights, quality is not measured here), `ember_eval ... --window 32 --decode 24 --runs 2` on
+2026-12-30, 4 vCPU Intel Xeon @ 2.30 GHz cloud VM. RSS is `VmRSS` from `/proc` right after loading and at the end of the run:
+
+| how the weights are loaded | file size | weight bytes | RSS after load | RSS at end |
+|---|---|---|---|---|
+| float32 file, no quantization | 438 MB | 438 MB | 4 MB (lazily mapped) | 432 MB |
+| float32 file, `--quant 8` (quantize at load) | 438 MB | 147 MB | 511 MB | 544 MB |
+| float32 file, `--quant 4` (quantize at load) | 438 MB | 97 MB | 462 MB | 495 MB |
+| `.embq` 8-bit, checksums verified | 147 MB | 147 MB | 148 MB | 148 MB |
+| `.embq` 8-bit, `--verify 0` | 147 MB | 147 MB | 100 MB | 148 MB |
+| `.embq` 4-bit, checksums verified | 97 MB | 97 MB | 99 MB | 99 MB |
+| `.embq` 4-bit, `--verify 0` | 97 MB | 97 MB | 67 MB | 99 MB |
+
+So quantizing at load time used *more* memory than not quantizing at all (the float file is read through the mapping and the quantized copy
+sits beside it), while the quantized file needs about a third (8-bit) or a quarter (4-bit) of the float32 footprint. Perplexity printed
+by the runs agrees between quantize-at-load and file (25573.3 and 23256.1 for 8- and 4-bit; these are a random model's, and meaningless as quality).
+I did not draw speed conclusions: decode speed in these runs varied from 10.7 to 24 tokens/s for identical code paths between
+repeats, so timing on this shared VM is too noisy for two repeats. Raw output: [bench/results/2026-12-30-quantized-files.md](bench/results/2026-12-30-quantized-files.md).
 
 ## Integer kernels
 
@@ -226,7 +260,7 @@ bits. Each row is cut into groups of 32 weights; a group keeps one float scale `
 Zettlemoyer, "The case for 4-bit precision" (2022). Activations stay float (weight-only), so the matmul kernels
 (`matmul_nt_q8`, `matmul_nt_q4`, scalar and AVX2) turn integers into floats in registers and scale once per group.
 The embedding table (which is also the output projection) and the norm weights stay float32.
-Quantizing happens at load time from the float file; there is no separate quantized file format yet.
+Quantizing can happen at load time from the float file (`--quant 8|4`), or once, into a quantized file that is memory-mapped and used in place (next section).
 
 Tests (`tests/test_quant.cpp`): error per weight at most half a step, exact all-zero and extreme groups, bad arguments
 rejected, the kernels equal a float matmul on the dequantized weights (scalar and AVX2, including group sizes that are not a multiple of 8), model logits

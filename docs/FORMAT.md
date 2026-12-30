@@ -129,3 +129,28 @@ Forward pass: `x = tok_emb[id] + pos_emb[position]`; per layer `x += Wo(attn(LN(
 `0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))` (Hugging Face `gelu_new`). Attention is causal with scale `1/sqrt(head_dim)`.
 Hugging Face stores projections transposed (`Conv1D`, `[in, out]`) with q, k, v fused into `c_attn`;
 the converter transposes and splits them. Reference files for GPT-2 use the same `act.*` names as above.
+
+## Quantized weights (`*.embq`, `qformat` = 1)
+
+Written by `ember_quantize MODEL.emb OUT.embq --bits 8|4 [--group 32]` (`qformat::write_quantized`) from any f32 model file.
+It is the tensor container above, with the same tensors except that each of `layers.{i}.{wq,wk,wv,wo,w_gate,w_up,w_down}` (call
+it NAME, shape `[rows, cols]`) is replaced by
+
+| tensor | dtype | shape | content |
+|---|---|---|---|
+| `NAME.q` | u8 | `[rows, cols]` (8-bit) or `[rows, cols / 2]` (4-bit) | the codes, in the layout of `include/ember/quant.hpp` |
+| `NAME.s` | f32 | `[rows, cols / group]` | one scale per group, finite and not negative |
+
+and these metadata entries are added to the originals: `qformat` (i64, the version, 1), `quant_bits` (4 or 8), `quant_group`
+(even, at most 2^20), and for **every** tensor in the file, quantized or not, `crc32:<tensor name>` (i64, the CRC-32 of the tensor's
+bytes, polynomial 0xEDB88320 as in zlib). Tensors are written in name order; `tok_emb`, the norms and biases stay f32.
+
+A loader must reject, besides everything the container rejects: an unknown `qformat`, `quant_bits` other than 4 or 8, a bad group,
+a tensor without a checksum entry, a checksum entry without a tensor, a checksum mismatch, a quantized tensor of the wrong type
+or shape, a scale that is NaN, infinite or negative, and (8-bit) a code of -128, because the integer kernels need -127..127.
+The checksum check reads the whole file once and can be switched off (`QuantOptions::verify`, `--verify 0`); the structural
+checks and the scale checks always run, the -128 scan runs only with verification on.
+
+Not covered by any checksum: the header (metadata and tensor table) and the zero padding between tensors. A flipped bit in
+the header is caught only if it makes the header inconsistent (wrong lengths, shapes, offsets or unknown values); a changed
+`norm_eps`, say, would load. If that matters, compare the file with a hash taken elsewhere.

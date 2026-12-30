@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "ember/container.hpp"
+#include "ember/qformat.hpp"
 #include "ember/quant.hpp"
 #include "ember/tensor.hpp"
 
@@ -57,6 +58,10 @@ struct QuantOptions {
   int bits = 0;
   std::size_t group = 32;
   bool int_activations = false;  // also quantize activations to int8 and use integer dot products (bits must be 8 or 4)
+  // Only for files written by qformat::write_quantized, whose matrices are used in place: `bits` must then be 0 (take
+  // the file's) or equal to the file's, and `group` is ignored. `verify` checks every checksum (reads the whole file once;
+  // pages stay clean and can be dropped again). With it off, a damaged file is only caught by the structural checks.
+  bool verify = true;
 };
 
 class Model {

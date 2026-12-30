@@ -46,6 +46,17 @@ std::size_t Model::weight_bytes() const {
 
 Model Model::from_container(Container c, QuantOptions quant) {
   if (quant.bits != 0 && quant.bits != 4 && quant.bits != 8) throw std::invalid_argument("quantization bits must be 0, 4 or 8");
+  const bool prequantized = c.has_meta("qformat");
+  if (prequantized) {
+    if (c.meta_int("qformat") != qformat::kVersion) throw FormatError("unsupported quantized file version");
+    const auto fb = c.meta_int("quant_bits"), fg = c.meta_int("quant_group");
+    if (fb != 4 && fb != 8) throw FormatError("quant_bits must be 4 or 8");
+    if (fg <= 0 || fg % 2 != 0 || fg > (1 << 20)) throw FormatError("bad quant_group");
+    if (quant.bits != 0 && quant.bits != fb) throw std::invalid_argument("the file holds " + std::to_string(fb) + "-bit weights");
+    if (quant.verify) qformat::verify(c);
+    quant.bits = static_cast<int>(fb);
+    quant.group = static_cast<std::size_t>(fg);
+  }
   Model m;
   if (quant.int_activations && quant.bits == 0) throw std::invalid_argument("int_activations needs 8-bit or 4-bit weights");
   m.quant_ = quant;
@@ -79,6 +90,23 @@ Model Model::from_container(Container c, QuantOptions quant) {
     m.pos_emb_ = weight(f, "pos_emb", {g.max_seq, g.dim});
   }
   const auto mat = [&](const std::string& name, std::size_t rows, std::size_t cols) {
+    if (prequantized) {
+      const auto bits = quant.bits;
+      const std::size_t gpr = cols / quant.group;
+      if (cols % quant.group != 0) throw FormatError("columns of '" + name + "' do not divide into groups");
+      const TensorInfo& qi = f.info(name + ".q");
+      const TensorInfo& si = f.info(name + ".s");
+      const std::size_t qcols = bits == 8 ? cols : cols / 2;
+      if (qi.dtype != DType::U8 || qi.shape != std::vector<std::size_t>{rows, qcols} ||
+          si.dtype != DType::F32 || si.shape != std::vector<std::size_t>{rows, gpr})
+        throw FormatError("quantized tensors of '" + name + "' have the wrong type or shape");
+      const float* sc = reinterpret_cast<const float*>(si.data);
+      for (std::size_t i = 0; i < si.count; ++i)
+        if (!(sc[i] >= 0.0f) || !std::isfinite(sc[i])) throw FormatError("bad scale in '" + name + "'");
+      Weight w{Tensor(), QMatrix::view(reinterpret_cast<const std::uint8_t*>(qi.data), sc, rows, cols, bits, quant.group)};
+      w.q.set_int_activations(quant.int_activations);
+      return w;
+    }
     Weight w{weight(f, name, {rows, cols}), {}};
     if (quant.bits != 0) {
       w.q = QMatrix::quantize(w.f.data(), rows, cols, quant.bits, quant.group);
