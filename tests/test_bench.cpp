@@ -31,16 +31,17 @@ TEST_CASE("every section runs on a tiny model and every correctness check passes
   cfg.dims.vocab = 50; cfg.dims.dim = 32; cfg.dims.layers = 3; cfg.dims.heads = 2; cfg.dims.ffn = 64; cfg.dims.max_seq = 64;
   cfg.draft_layers = 1; cfg.prompt = 8; cfg.decode = 6; cfg.rounds = 1; cfg.threads = {1, 2, 3};
   cfg.spec_k = {1, 3}; cfg.requests = 5; cfg.request_prompt = 4; cfg.request_new = 6; cfg.batch_sizes = {1, 3};
+  cfg.long_prompt = 30; cfg.runners = 2; cfg.runner_new = 10; cfg.chunk_sizes = {0, 4, 11};
   const auto rep = bench::run(cfg, bench::all_sections());
   for (const auto& f : rep.failed_checks) INFO(f);
   REQUIRE(rep.ok());
-  for (const char* heading : {"## Kernels", "## KV cache", "## Quantization", "## Threads", "## Speculative decoding", "## Continuous batching"})
+  for (const char* heading : {"## Kernels", "## KV cache", "## Quantization", "## Threads", "## Speculative decoding", "## Continuous batching", "## Chunked prompt processing"})
     REQUIRE(rep.markdown.find(heading) != std::string::npos);
   REQUIRE(rep.markdown.find("FAILED") == std::string::npos);
   // Each speculative row (3 drafts x 2 k values) and each batch size reports its own check.
   std::size_t checks = 0;
   for (auto p = rep.markdown.find("- passed:"); p != std::string::npos; p = rep.markdown.find("- passed:", p + 1)) ++checks;
-  REQUIRE(checks >= 6 + 2 + 1 + 1 + 2);
+  REQUIRE(checks >= 6 + 2 + 1 + 1 + 2 + 3);
 }
 
 TEST_CASE("run rejects an unknown section before doing any work, and oversized requests") {
