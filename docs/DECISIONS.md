@@ -216,3 +216,24 @@ Verification reads the whole file, which is a real cost on a large model (`--ver
 is not covered by a checksum (a container header cannot hold its own CRC without a layout change, and a damaged header almost always
 fails the structural checks); the group size is a property of the file, so `QuantOptions::group` is ignored for it; embeddings and
 norms stay f32 (the embedding table is also the output layer, and quantizing it changes quality more than the matrices do).
+
+## Paged KV cache: pages in a pool, prefix sharing by a trie of full pages, copy-on-write in the cache
+A cache is a page table into a `KVPool` rather than a block of `capacity` positions. Pages hold K and V for all layers and heads of
+`page_size` positions, so one page is one allocation and one reference count. Attention reads a page at a time (each page is
+contiguous), so the per-position arithmetic is unchanged and results are bit-identical across page sizes; the cost is a table lookup
+per page and slightly smaller dot-product batches (`matmul_nt` is called per page).
+
+Sharing: the prefix index has one trie node per full page of prompt tokens, keyed by the tokens themselves (compared exactly, so there is
+no hash collision to reason about). Only prompt pages are indexed and the scheduler never writes into a page after prefill, so it never needs
+a copy. Copy-on-write is still in `KVCache::prepare_write` because `fork()` and `truncate()` are public and speculative decoding truncates;
+without it, sharing would be a trap for the next caller.
+
+Memory accounting: the old scheduler reserved each request's worst case in bytes. Now each running request is promised the pages it can
+still allocate (worst case minus what it holds, minus shared pages). Admission requires `pinned + promised + need <= pool pages`, where
+pinned means in use and not evictable by the index. Pages held only by the index are free for the taking: they are evicted, least recently
+used leaf first, until the promise fits. This keeps the invariant that decoding can never fail to allocate. Trade-off: conservative, because
+promises use the worst case, so shared pages do not let more requests start unless their own worst case also fits. `kv_bytes_in_use`
+still means the sum of those promises. Eviction scans all trie nodes (O(nodes)); fine for thousands of pages, a heap would be needed beyond that.
+
+At least the last prompt token is always recomputed: the model must produce its logits to sample the first reply token, and the cache
+stores keys and values, not logits. A prefix hit therefore never covers a whole prompt that is an exact multiple of the page size.

@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below), integer kernels (int8 activations with integer dot products, `--int-act 1`) and a memory-mapped, checksummed quantized file format (`ember_quantize`). [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: a paged KV cache with shared prompt prefixes, GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below), integer kernels (int8 activations with integer dot products, `--int-act 1`) and a memory-mapped, checksummed quantized file format (`ember_quantize`). [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -165,7 +165,32 @@ depend on model quality.
 requests, lets finished or cancelled ones leave and admits waiting ones (one prefill per step) while keeping total KV cache
 memory under a configured budget. It does no I/O; the HTTP server on top of it is the next change. Tests check that batched
 output equals running each request alone token for token (greedy and seeded sampling, any batch size), that cancelling frees memory
-at once, and that the memory budget is never exceeded. No speed figures yet: the benchmark item will measure them. Trade-offs are in docs/DECISIONS.md.
+at once, and that the memory budget is never exceeded. Trade-offs are in docs/DECISIONS.md.
+
+### Paged KV cache and shared prefixes
+
+Keys and values live in fixed-size pages (`include/ember/kvpool.hpp`, default 16 positions) taken from a pool as a sequence grows,
+instead of one block sized for the longest possible reply. Each `KVCache` is a page table; a page has a reference count.
+`KVCache::fork()` shares every page with the original, and a page that more than one cache holds is copied before either
+writes to it (copy-on-write). The scheduler keeps a trie of finished prompt prefixes (`include/ember/prefix.hpp`), one node per
+full page of prompt tokens. A new request first looks up the longest indexed prefix, takes those pages by reference and
+runs only the remaining prompt tokens through the model. At least the last prompt token is always computed, because its logits
+start the reply. Pages only the trie holds are dropped, least recently used leaf first, when a newcomer needs room.
+The same idea is used by vLLM (PagedAttention, Kwon et al., SOSP 2023) and SGLang (RadixAttention); this is an original small version.
+
+What the tests establish (`tests/test_kvpool.cpp`):
+- results are bit for bit the same for page sizes 1, 2, 3, 7 and 16, and the same as before paging within 1e-4 of a one-shot pass;
+- a forked cache and its parent diverge correctly, and truncating into a shared page then writing copies it;
+- with sharing on or off, greedy and sampled output of 8 random requests with overlapping prompts equals running each alone, for four page sizes and batch sizes;
+- the number of reused positions is exact (for example 8 of 9 shared tokens with pages of 4; an identical 8-token prompt reuses only 4);
+- a randomized stress run with a 12-page budget and 25 requests never exhausts the pool and never exceeds the budget.
+
+Limits, stated plainly: only whole pages of the *prompt* are shared (generated tokens are not indexed); the prefix must match from
+position 0, there is no sharing of a common middle; sharing is per model and per process, and the index is lost on restart. Admission
+control promises each running request the pages it may still need, so a request can wait even when shared pages would make it
+cheaper than its worst case. The speed benefit has **not been measured** here: the reference models need Python and PyTorch, which this
+build environment did not have, so no timing is claimed; the tests count reused positions instead. `/stats` reports
+`prompt_tokens`, `prefix_hit_tokens`, `kv_pages_in_use` and `prefix_pages`. `SchedulerConfig::page_size` and `prefix_sharing` control it.
 
 ## Server
 
@@ -176,7 +201,7 @@ One engine thread runs the scheduler; each connection has a thread that forwards
 ```
 curl -N -d '{"prompt": "ROMEO:", "max_tokens": 40, "temperature": 0.8, "top_p": 0.9, "seed": 1}' localhost:8080/v1/generate
 # data: {"token":32,"text":" "}   ... one line per token ... then   data: {"done":true,"reason":"length"}
-curl localhost:8080/stats        # steps, tokens, decode_rows (sum of batch sizes), kv_bytes_in_use, running, waiting
+curl localhost:8080/stats        # steps, tokens, decode_rows (sum of batch sizes), kv_bytes_in_use, running, waiting, prefix_hit_tokens
 curl localhost:8080/health
 ```
 
