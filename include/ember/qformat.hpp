@@ -26,7 +26,7 @@ bool is_matrix_name(const std::string& name);
 void write_quantized(const Container& src, const std::string& path, int bits, std::size_t group = 32);
 
 // Throws FormatError unless every tensor has exactly one checksum entry that matches its bytes, no checksum entry is
-// left over, and the codes are valid (an 8-bit code is never -128, which the integer kernels rely on).
+// left over, and the codes are valid (an 8-bit code is never -128, the writer's range).
 // Reads every byte of the file once.
 void verify(const Container& c);
 

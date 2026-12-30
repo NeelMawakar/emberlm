@@ -135,7 +135,7 @@ void verify(const Container& c) {
   std::size_t crc_keys = 0;
   for (const auto& kv : c.metadata()) if (kv.first.rfind("crc32:", 0) == 0) ++crc_keys;
   if (crc_keys != seen) throw FormatError("checksum entry for a tensor that does not exist");
-  // A checksum only proves the bytes are the ones that were written. The integer kernels need 8-bit codes in [-127, 127].
+  // A checksum only proves the bytes are the ones that were written. The writer never emits -128, so a file with one is not ours.
   if (c.meta_int("quant_bits") == 8)
     for (const std::string& name : c.tensor_names()) {
       if (name.size() < 2 || name.compare(name.size() - 2, 2, ".q") != 0) continue;

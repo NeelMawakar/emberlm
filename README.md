@@ -49,8 +49,7 @@ CI runs all three. Design notes are in [docs/DECISIONS.md](docs/DECISIONS.md).
 A `.embq` file holds the 8- or 4-bit codes and scales of every big matrix (layout in [docs/FORMAT.md](docs/FORMAT.md)) next to the
 float embedding table and norms. The model uses the codes straight from the memory map, so nothing is quantized or copied at
 start-up, and the logits are identical to quantizing at load time (a test compares them bit for bit, with and without integer activations).
-Every tensor carries a CRC-32; a truncated or damaged file, a bad scale, an 8-bit code of -128 or an unknown version is
-rejected with a `FormatError`. Tests cut a file at every length, flip every byte of every tensor, and apply 4000 random
+Every tensor carries a CRC-32; a truncated or damaged file, a bad scale or an unknown version is rejected with a `FormatError`, and with verification on so is an 8-bit code of -128 (never written; the check is skipped by `--verify 0`). Tests cut a file at every length, flip every byte of every tensor, and apply 4000 random
 damages per bit width (run under AddressSanitizer in CI). The CRC detects accidents, not tampering, and the header and padding are not covered (see FORMAT.md).
 
 Measured memory, with a **randomly initialised** model (d=1024, 8 layers, 16 heads, ffn 2752, vocab 8192; 438 MB as float32; the speed and

@@ -51,7 +51,7 @@ Model Model::from_container(Container c, QuantOptions quant) {
     if (c.meta_int("qformat") != qformat::kVersion) throw FormatError("unsupported quantized file version");
     const auto fb = c.meta_int("quant_bits"), fg = c.meta_int("quant_group");
     if (fb != 4 && fb != 8) throw FormatError("quant_bits must be 4 or 8");
-    if (fg <= 0 || fg % 2 != 0 || fg > (1 << 20)) throw FormatError("bad quant_group");
+    if (fg <= 0 || fg % 2 != 0 || fg > 65536) throw FormatError("bad quant_group");
     if (quant.bits != 0 && quant.bits != fb) throw std::invalid_argument("the file holds " + std::to_string(fb) + "-bit weights");
     if (quant.verify) qformat::verify(c);
     quant.bits = static_cast<int>(fb);

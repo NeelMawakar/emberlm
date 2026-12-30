@@ -142,12 +142,12 @@ it NAME, shape `[rows, cols]`) is replaced by
 | `NAME.s` | f32 | `[rows, cols / group]` | one scale per group, finite and not negative |
 
 and these metadata entries are added to the originals: `qformat` (i64, the version, 1), `quant_bits` (4 or 8), `quant_group`
-(even, at most 2^20), and for **every** tensor in the file, quantized or not, `crc32:<tensor name>` (i64, the CRC-32 of the tensor's
+(even, at most 65536, so a group's int32 dot product of int8 values cannot overflow), and for **every** tensor in the file, quantized or not, `crc32:<tensor name>` (i64, the CRC-32 of the tensor's
 bytes, polynomial 0xEDB88320 as in zlib). Tensors are written in name order; `tok_emb`, the norms and biases stay f32.
 
 A loader must reject, besides everything the container rejects: an unknown `qformat`, `quant_bits` other than 4 or 8, a bad group,
 a tensor without a checksum entry, a checksum entry without a tensor, a checksum mismatch, a quantized tensor of the wrong type
-or shape, a scale that is NaN, infinite or negative, and (8-bit) a code of -128, because the integer kernels need -127..127.
+or shape, a scale that is NaN, infinite or negative, and (8-bit) a code of -128, which the writer never produces (the integer kernels would in fact cope with it; the check keeps files to the writer's range).
 The checksum check reads the whole file once and can be switched off (`QuantOptions::verify`, `--verify 0`); the structural
 checks and the scale checks always run, the -128 scan runs only with verification on.
 

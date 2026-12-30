@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -20,7 +21,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::string tmp_path(const std::string& tag) { return (fs::temp_directory_path() / ("ember_qf_" + tag)).string(); }
+std::string tmp_path(const std::string& tag) {
+  return (fs::temp_directory_path() / ("ember_qf_" + std::to_string(::getpid()) + "_" + tag)).string();
+}
 
 std::vector<std::byte> read_file(const std::string& p) {
   std::ifstream in(p, std::ios::binary);
@@ -240,6 +243,16 @@ TEST_CASE("a valid checksum does not excuse nonsense content") {
   REQUIRE_NOTHROW(load_bytes(rebuilt(f.quant, [](Builder&) {})));  // the helper itself is sound
   SECTION("8-bit code -128") {
     const auto bad = rebuilt(f.quant, [](Builder& b) { tensor(b, "layers.0.wo.q").bytes[3] = std::byte{0x80}; });
+    REQUIRE_THROWS_AS(load_bytes(bad), FormatError);
+  }
+  SECTION("-128 passes only when verification is off") {
+    const auto bad = rebuilt(f.quant, [](Builder& b) { tensor(b, "layers.0.wo.q").bytes[3] = std::byte{0x80}; });
+    QuantOptions off;
+    off.verify = false;
+    REQUIRE_NOTHROW(load_bytes(bad, off));
+  }
+  SECTION("a group above the cap") {
+    const auto bad = rebuilt(f.quant, [](Builder& b) { set_meta(b, "quant_group", 131072); });
     REQUIRE_THROWS_AS(load_bytes(bad), FormatError);
   }
   SECTION("NaN, infinite or negative scale") {
