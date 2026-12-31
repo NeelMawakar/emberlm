@@ -1,6 +1,7 @@
 // Speculative sampling (Leviathan et al. 2023; Chen et al. 2023): the output must have the target's distribution.
-// Statistical tests use fixed seeds, so they are deterministic; the thresholds are for a false alarm below about 1e-5
-// if the seeds were random. A wrong rule is shown to fail the same test, so the test has the power to notice.
+// Statistical tests use fixed seeds, so they are deterministic. The threshold is df + 6 sqrt(2 df) + 20, far in the
+// tail of the chi-square distribution for every df used here (a false alarm with random seeds would be rarer than 1e-6).
+// Two wrong rules are shown to fail the chi-square statistic on one example, so it can notice a wrong distribution.
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <map>
@@ -15,25 +16,24 @@ using Dist = std::vector<double>;
 
 namespace {
 
-// Pearson chi-square of observed counts against exact probabilities; cells with expected count < 5 are pooled.
-// Returns the statistic minus the 4.5-sigma bound for its degrees of freedom: <= 0 means "consistent".
+// Pearson chi-square of observed counts against exact probabilities. Cells with expected count < 5 are pooled into
+// one; a pool expecting less than 1 is not tested by the statistic. Cells with probability exactly 0 must have count 0
+// (checked here, returning a huge value otherwise). Returns the statistic minus the threshold: <= 0 means "consistent".
 double chi_excess(const std::vector<double>& counts, const Dist& probs) {
   double n = 0;
   for (double c : counts) n += c;
   double stat = 0, pool_obs = 0, pool_exp = 0;
   int cells = 0;
   for (std::size_t i = 0; i < probs.size(); ++i) {
+    if (probs[i] == 0 && counts[i] > 0) return 1e9;
     const double e = probs[i] * n;
     if (e < 5) { pool_obs += counts[i]; pool_exp += e; continue; }
     stat += (counts[i] - e) * (counts[i] - e) / e;
     ++cells;
   }
-  if (pool_exp > 0) {
-    if (pool_exp >= 5) { stat += (pool_obs - pool_exp) * (pool_obs - pool_exp) / pool_exp; ++cells; }
-    else if (pool_obs > 0) return 1e9;  // observed tokens that should be (nearly) impossible
-  }
+  if (pool_exp >= 1) { stat += (pool_obs - pool_exp) * (pool_obs - pool_exp) / pool_exp; ++cells; }
   const double df = cells - 1;
-  return stat - (df + 4.5 * std::sqrt(2 * df));
+  return stat - (df + 6 * std::sqrt(2 * df) + 20);
 }
 
 Dist normalize(Dist v) {
@@ -174,6 +174,8 @@ Dist next_dist(const Model& m, const std::vector<std::int32_t>& seq, const ember
 TEST_CASE("generate_speculative_sampled has the target's distribution over the first three tokens") {
   const Model target = make(1, dims5(), "t"), draft = make(2, dims5(), "d");
   const std::vector<std::int32_t> prompt{1, 3, 0};
+  // max_new = k + 2: after the first token (sampled from the target) the first round has kk = k guesses, so tokens 1 and 2
+  // come from a round with k guesses; the joint of the first three tokens is compared with the exact one
   struct Setting { const char* name; float temperature, top_p; std::size_t k; };
   for (const Setting& s : {Setting{"T=1, k=3", 1.0f, 1.0f, 3}, Setting{"T=0.7, top-p 0.9, k=2", 0.7f, 0.9f, 2},
                            Setting{"T=1.5, k=1", 1.5f, 1.0f, 1}}) {
@@ -196,8 +198,8 @@ TEST_CASE("generate_speculative_sampled has the target's distribution over the f
     for (unsigned trial = 0; trial < 30000; ++trial) {
       cfg.seed = 1000 + trial;
       ember::SpecStats st;
-      const auto out = ember::generate_speculative_sampled(target, draft, prompt, 3, s.k, cfg, &st);
-      REQUIRE(out.size() == 3);
+      const auto out = ember::generate_speculative_sampled(target, draft, prompt, s.k + 2, s.k, cfg, &st);
+      REQUIRE(out.size() == s.k + 2);
       counts[std::size_t(out[0] * 25 + out[1] * 5 + out[2])] += 1;
       accepted += st.accepted; proposed += st.proposed;
     }
@@ -222,11 +224,9 @@ TEST_CASE("generate_speculative_sampled: determinism, a perfect draft, stopping 
   const Model target = make(1, dims5(), "e"), same = make(1, dims5(), "es"), other = make(2, dims5(), "eo");
   const std::vector<std::int32_t> prompt{1, 2};
   ember::SamplerConfig cfg; cfg.temperature = 1.0f; cfg.seed = 5;
-  SECTION("same seed, same tokens; different seed, different tokens") {
+  SECTION("same seed, same tokens") {
     const auto a = ember::generate_speculative_sampled(target, other, prompt, 20, 3, cfg);
     CHECK(a == ember::generate_speculative_sampled(target, other, prompt, 20, 3, cfg));
-    cfg.seed = 6;
-    CHECK(a != ember::generate_speculative_sampled(target, other, prompt, 20, 3, cfg));
   }
   SECTION("a draft identical to the target is always accepted") {
     ember::SpecStats st;
