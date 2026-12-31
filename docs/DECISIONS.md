@@ -253,3 +253,24 @@ never shared. Chunking changes only how many positions go into each `forward` ca
 so tokens are identical (tested for chunk sizes 1, 2, 3, 5, 16 and 100 with prompts up to 15 tokens). Trade-off, measured: a chunk lowers the worst stall of running requests 1.7x to 8x
 but raises the long prompt's own time to first token (+38% at chunk 16 clearly; +10% to +12% at chunks 48 and 96 is within noise) and the typical (95th percentile) step delay, since each step during
 the prefill now does extra work. A small chunk is not free: the benchmark shows 58 ms (chunk 16) and 128 ms (chunk 48) p95 against 14 ms.
+
+## Structured output: a byte automaton, masks per state, and a budget rule that makes completion a guarantee
+The automaton works on bytes, not tokens or characters. A token is just a byte string, so tokens that split a UTF-8 character, an escape
+or a number need no special handling, and the same code works for any tokenizer. Cost: the token lists must be computed by walking a trie
+of all token bytes; this is cached per DFA state (the lists are the memory cost: up to vocabulary size entries for each state, large inside a string).
+The DFA is built lazily because the full DFA of a schema with bounded strings and arrays is much bigger than what any one reply visits.
+
+Completion: masking alone keeps a prefix valid but not finishable within `max_new`: the model could open a string at the last token. So a
+token is allowed only if the shortest way to finish, in bytes, fits in the tokens left. That treats every token as one byte, which is
+pessimistic (it rejects some tokens that would have fitted) but safe, and it is only claimed when all 256 single-byte tokens exist.
+The shortest completion is computed on the NFA states, which is exact for the DFA state as a set. The effect on quality is that a tight
+budget can force an abrupt short reply; with enough budget it never binds.
+
+Supported subset: a deliberately small one, with unknown keywords rejected, because an ignored `pattern` or `minimum` would silently give replies
+that look constrained and are not. Compact output with a fixed property order was chosen because allowing whitespace multiplies DFA states
+and lets a model spend its budget on spaces; `additionalProperties` only as false for the same reason (an open object has no finite
+shortest-completion story that is useful). Not done: numeric ranges, `pattern`, `$ref`, `oneOf`/`allOf`, free property order, and
+integration with the scheduler and server (the constraint lives in `generate_structured`, which is single-request; batching requests with
+different grammars would need a masker per request and a mask step inside the batch loop).
+Random-model tests: the model weights do not matter for validity (the mask decides), so tests use small random models and check that
+the constrained choice equals the model's best allowed token; quality of constrained text from a trained model is not measured here.

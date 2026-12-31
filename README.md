@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: a paged KV cache with shared prompt prefixes, GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below), integer kernels (int8 activations with integer dot products, `--int-act 1`) and a memory-mapped, checksummed quantized file format (`ember_quantize`), chunked prompt processing (`--prefill-chunk`) and speculative sampling (`generate_speculative_sampled`). [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: a paged KV cache with shared prompt prefixes, GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below), integer kernels (int8 activations with integer dot products, `--int-act 1`) and a memory-mapped, checksummed quantized file format (`ember_quantize`), chunked prompt processing (`--prefill-chunk`) speculative sampling (`generate_speculative_sampled`) and structured output (`generate_structured`: replies that always fit a JSON Schema). [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -420,6 +420,59 @@ Run on 2026-12-21 with `./build/ember_bench --rounds 7` (one unrecorded warm-up 
 
 The quantization and speculative rows are unfavourable on this machine and are reported as measured. Timing on this VM moved by 10 to 20% between repeated runs earlier in the project, so treat differences under that as unproven.
 Not measured: any larger model, memory-bound regimes, other CPUs, the HTTP server end to end.
+
+## Structured output
+
+`generate_structured` makes every finished reply valid JSON for a schema, by setting the logits of every token that would break the
+schema to -infinity before the sampler runs. Nothing is retried or repaired afterwards.
+
+```
+./build/ember_json tokenizer.bin schema.json --model model.emb --prompt "Reply:" --n 200 --temp 0.8 --seed 1
+```
+
+How it works (code in `src/structured.cpp`, header `include/ember/structured.hpp`):
+
+1. The schema is compiled to an NFA over **bytes** (Thompson construction), then to a DFA built lazily by the subset construction,
+   so only states that the walk over the tokens reaches are built (more than the states of the sampled reply). Working on bytes means a token that ends in the middle of a
+   UTF-8 character or an escape needs no special case.
+2. A trie of every token's bytes is walked together with the DFA. A branch is dropped as soon as the DFA has no transition, so the
+   cost follows the tokens that fit, not the vocabulary size. The list of allowed tokens for a DFA state is cached.
+   The idea follows Willard and Louf, "Efficient Guided Generation for Large Language Models" (2023); the code is written here.
+3. **A token budget that guarantees completion.** The NFA also gives, for each state, the fewest bytes still needed to finish
+   (a 0-1 breadth-first search backwards from the accepting state). A token is allowed only if the reply can still be finished in the tokens
+   that remain, assuming one byte per token, which is always possible when the vocabulary has all 256 single-byte tokens (the
+   masker checks this; otherwise the guarantee is not claimed). So with `max_new` at least the shortest valid reply,
+   every reply is complete, never cut off in the middle of a string. If even the shortest reply does not fit, the call throws.
+
+Supported schema keywords: `type` (object, array, string, integer, number, boolean, null), `properties`, `required`,
+`additionalProperties: false`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `enum`, `const`, `anyOf`, and the notes
+`title`, `description`, `$schema`. Everything else (`pattern`, `$ref`, `oneOf`, `minimum`, ...) is rejected with an error rather than ignored.
+Limits to know about: replies are compact JSON (no spaces); properties come in the order the schema lists them and only those; integers and
+numbers have no range or digit limit (a model can write 100 digits, as the example below shows); a grammar over 200000 NFA states is refused, which also happens to deeply nested objects with many properties (a property is compiled twice, once with and once without a leading comma); the cache of allowed tokens has no size limit, so a long bounded string (hundreds of characters) with a large vocabulary can use gigabytes; a token over 4096 bytes is refused.
+Strings accept any valid UTF-8 and every escape, with surrogates only in valid pairs.
+
+Tests (`tests/test_structured.cpp`): a strict JSON parser; hand-picked accept and reject cases per keyword; 15 schemas, each with 150
+random valid values and 900 one-byte damages (deleted, inserted, replaced, truncated) judged by an independent checker written
+without the grammar; the allowed-token list against a brute-force walk of every token; replies from random models at several
+temperatures and budgets down to the exact shortest length, all required to be valid; greedy output equal to the best allowed token
+recomputed without the cache. Breaking the budget rule or the surrogate rule makes tests fail (checked by hand).
+
+Cost per token, measured with `ember_json tokenizer.bin schema.json --n 200 --runs 3 --seed 1` on 2026-12-31 (4 vCPU Intel Xeon @ 2.30 GHz
+cloud VM, one thread). The model is **randomly initialised** (d=512, 6 layers, 8 heads, ffn 1376): speed does not depend on the weights, but the
+text is only random valid JSON and says nothing about quality. The tokenizer has 4256 tokens (256 bytes + 4000 merges trained on this
+repository's documents), the schema is an object with six properties (a nested object, an array, strings up to 30 characters). "mask" is the time
+to build the allowed list and the masked logits, including building new DFA states; it excludes sampling and the model.
+
+| | mask, ms per token | model, ms per token | trie nodes visited |
+|---|---|---|---|
+| cache on, run 1 (empty cache) | 0.038 | 4.14 | 83 013 (56 state lists built) |
+| cache on, runs 2 and 3 | 0.003 | 4.04, 4.17 | 0 |
+| cache off, runs 1 to 3 | 0.043, 0.030, 0.026 | 4.48, 4.10, 3.84 | 137 487 each |
+
+So the constraint costs under 1% of a decode step here, even with no cache. This says nothing about a 50 000-token vocabulary, where the
+walk visits more nodes (the cost grows with the number of tokens that fit, which is large inside a string), or about a real model, where
+the model step is slower. The example reply contains integers of 100 digits because the random model has no preference and nothing in
+the schema limits them: valid, as the schema says, not sensible.
 
 ## Reference models
 
