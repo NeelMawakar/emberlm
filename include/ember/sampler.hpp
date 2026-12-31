@@ -32,10 +32,15 @@ class Sampler {
   // For greedy it is one-hot. Exposed so tests can check it exactly.
   static std::vector<double> distribution(std::span<const float> logits, const SamplerConfig& cfg);
 
+ // A draw from an explicit distribution (non-negative weights, not necessarily summing to exactly 1; the last
+  // positive entry is returned if rounding leaves the draw above the total). Uses the same random stream as
+  // `sample`. Throws std::invalid_argument if no weight is positive or any is negative or not finite.
+  std::int32_t draw(std::span<const double> p);
+  double uniform();  // [0, 1)
+
  private:
   SamplerConfig cfg_;
   std::uint64_t state_;
-  double uniform();  // [0, 1)
 };
 
 std::int32_t argmax(std::span<const float> logits);  // lowest index among ties

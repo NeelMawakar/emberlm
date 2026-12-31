@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "ember/model.hpp"
+#include "ember/sampler.hpp"
 
 namespace ember {
 
@@ -35,5 +36,36 @@ struct SpecStats {
 std::vector<std::int32_t> generate_speculative(const Model& target, const Model& draft, std::span<const std::int32_t> prompt,
                                                std::size_t max_new, std::size_t k, SpecStats* stats = nullptr,
                                                const std::function<bool(std::int32_t)>& on_token = nullptr);
+
+// ---- Sampling (temperature and top-p) ----
+//
+// The rejection rule of both papers. The draft draws guess d_i from its own distribution q_i; the target's
+// distribution at the same place is p_i. The guess is kept with probability min(1, p_i(d_i) / q_i(d_i)). On the first
+// rejection the replacement token is drawn from the residual norm(max(0, p_i - q_i)) and the round ends; if every
+// guess is kept, one more token is drawn from p_k. Then each emitted token has exactly the distribution p_i given the
+// tokens before it, whatever q is: P(emit x) = q(x) min(1, p(x)/q(x)) + P(reject) * residual(x) = p(x).
+// tests/test_speculative_sampling.cpp checks this by simulation. Both models go through Sampler::distribution with
+// the same temperature and top-p, so a token outside the target's nucleus has p = 0 and is never emitted.
+
+struct VerifyResult {
+  std::size_t accepted = 0;  // guesses kept (a prefix of the guesses)
+  std::int32_t next = 0;     // the token after them: a replacement from the residual, or a bonus drawn from p_k
+};
+
+// One round's decision. `p` has draft.size() + 1 rows (target distributions: row i for the place of guess i, the last
+// row for the place after all guesses); `q` has draft.size() rows (the distributions the guesses were drawn from).
+// Throws std::invalid_argument on a size mismatch, rows of different lengths, a guess outside the rows, or a guess
+// with q_i(d_i) = 0 (it could not have been drawn).
+VerifyResult speculative_verify(std::span<const std::vector<double>> p, std::span<const std::vector<double>> q,
+                                std::span<const std::int32_t> draft, Sampler& rng);
+
+// Like generate_speculative, but for sampling: the tokens are a sample from the target's distribution, as if
+// generate() had been called with a Sampler of this config (not the same tokens for the same seed, but the same
+// distribution). With temperature 0 the rule reduces to the greedy test and the output equals plain greedy
+// decoding. One random stream, from cfg.seed. Same stopping rules, errors and statistics.
+std::vector<std::int32_t> generate_speculative_sampled(const Model& target, const Model& draft, std::span<const std::int32_t> prompt,
+                                                       std::size_t max_new, std::size_t k, const SamplerConfig& cfg,
+                                                       SpecStats* stats = nullptr,
+                                                       const std::function<bool(std::int32_t)>& on_token = nullptr);
 
 }  // namespace ember

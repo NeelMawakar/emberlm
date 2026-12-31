@@ -77,10 +77,14 @@ std::vector<double> Sampler::distribution(std::span<const float> logits, const S
   return p;
 }
 
-std::int32_t Sampler::sample(std::span<const float> logits) {
-  if (cfg_.temperature == 0.0f) return argmax(logits);
-  const auto p = distribution(logits, cfg_);
-  const double u = uniform();
+std::int32_t Sampler::draw(std::span<const double> p) {
+  double total = 0.0;
+  for (double x : p) {
+    if (!std::isfinite(x) || x < 0.0) throw std::invalid_argument("weights must be finite and >= 0");
+    total += x;
+  }
+  if (!(total > 0.0)) throw std::invalid_argument("no positive weight to draw from");
+  const double u = uniform() * total;
   double cum = 0.0;
   std::size_t last = 0;
   for (std::size_t i = 0; i < p.size(); ++i) {
@@ -90,6 +94,11 @@ std::int32_t Sampler::sample(std::span<const float> logits) {
     if (u < cum) return static_cast<std::int32_t>(i);
   }
   return static_cast<std::int32_t>(last);  // rounding left u just above the total
+}
+
+std::int32_t Sampler::sample(std::span<const float> logits) {
+  if (cfg_.temperature == 0.0f) return argmax(logits);
+  return draw(distribution(logits, cfg_));
 }
 
 }  // namespace ember
