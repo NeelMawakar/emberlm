@@ -433,7 +433,7 @@ schema to -infinity before the sampler runs. Nothing is retried or repaired afte
 How it works (code in `src/structured.cpp`, header `include/ember/structured.hpp`):
 
 1. The schema is compiled to an NFA over **bytes** (Thompson construction), then to a DFA built lazily by the subset construction,
-   so only states that a reply actually reaches are ever built. Working on bytes means a token that ends in the middle of a
+   so only states that the walk over the tokens reaches are built (more than the states of the sampled reply). Working on bytes means a token that ends in the middle of a
    UTF-8 character or an escape needs no special case.
 2. A trie of every token's bytes is walked together with the DFA. A branch is dropped as soon as the DFA has no transition, so the
    cost follows the tokens that fit, not the vocabulary size. The list of allowed tokens for a DFA state is cached.
@@ -448,7 +448,7 @@ Supported schema keywords: `type` (object, array, string, integer, number, boole
 `additionalProperties: false`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `enum`, `const`, `anyOf`, and the notes
 `title`, `description`, `$schema`. Everything else (`pattern`, `$ref`, `oneOf`, `minimum`, ...) is rejected with an error rather than ignored.
 Limits to know about: replies are compact JSON (no spaces); properties come in the order the schema lists them and only those; integers and
-numbers have no range or digit limit (a model can write 100 digits, as the example below shows); a grammar over 200000 NFA states is refused.
+numbers have no range or digit limit (a model can write 100 digits, as the example below shows); a grammar over 200000 NFA states is refused, which also happens to deeply nested objects with many properties (a property is compiled twice, once with and once without a leading comma); the cache of allowed tokens has no size limit, so a long bounded string (hundreds of characters) with a large vocabulary can use gigabytes; a token over 4096 bytes is refused.
 Strings accept any valid UTF-8 and every escape, with surrogates only in valid pairs.
 
 Tests (`tests/test_structured.cpp`): a strict JSON parser; hand-picked accept and reject cases per keyword; 15 schemas, each with 150

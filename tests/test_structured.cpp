@@ -189,6 +189,8 @@ TEST_CASE("the JSON parser accepts exactly RFC 8259 values") {
                           "[1,]", "{\"a\":1,}", "{a:1}", "[1 2]", "tru", "nul", "1 2", "\"\t\"", "'a'", "[", "{\"a\"}"})
     CHECK_THROWS_AS(parse_json(bad), std::invalid_argument);
   CHECK_THROWS_AS(parse_json(std::string(70, '[') + std::string(70, ']')), std::invalid_argument);  // too deep
+  CHECK_THROWS_AS(parse_json(std::string(65, '[') + std::string(65, ']')), std::invalid_argument);
+  CHECK_NOTHROW(parse_json(std::string(63, '[') + std::string(63, ']')));
   CHECK_NOTHROW(parse_json(std::string(60, '[') + std::string(60, ']')));
   const auto v = parse_json("\"\\u00e9\\ud83d\\ude00\"");
   CHECK(v.text == "\xC3\xA9\xF0\x9F\x98\x80");
@@ -202,7 +204,8 @@ TEST_CASE("schemas outside the subset are rejected, not ignored") {
                           R"({"type":"object","properties":{"a":{"type":"null"}},"required":["b"]})", R"({"type":"integer","properties":{}})",
                           R"({"type":"string","enum":[1]})", R"({"enum":[]})", R"({"anyOf":[]})", R"({"type":"wat"})", R"({})", R"([])",
                           R"({"type":"string","minLength":-1})", R"({"type":"string","maxLength":1.5})", R"({"type":"integer","const":"a"})",
-                          R"({"enum":[1],"const":1})", "not json"})
+                          R"({"enum":[1],"const":1})", "not json", R"({"enum":["a"],"minLength":5})", R"({"anyOf":[{"type":"null"}],"minItems":3})",
+                          R"({"type":"string","type":"null"})"})
     CHECK_THROWS_AS(Grammar::from_schema(bad), SchemaError);
   CHECK_NOTHROW(Grammar::from_schema(R"({"type":"object","title":"t","description":"d","$schema":"x","additionalProperties":false})"));
   // a huge bound is refused rather than allocating without limit

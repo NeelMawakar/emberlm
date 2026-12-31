@@ -112,7 +112,7 @@ struct Parser {
     return std::string(s.substr(b, i - b));
   }
   JsonValue value(int depth) {
-    if (depth > kMaxDepth) fail("nesting too deep");
+    if (depth >= kMaxDepth) fail("nesting too deep");
     ws();
     if (i >= s.size()) fail("unexpected end");
     JsonValue v;
@@ -129,6 +129,7 @@ struct Parser {
         ws();
         if (!eat(':')) fail("expected ':'");
         JsonValue m = value(depth + 1);
+        if (v.find(k)) fail("duplicate property name");
         v.members.emplace_back(std::move(k), std::move(m));
         ws();
         if (eat(',')) continue;
@@ -385,6 +386,12 @@ struct Grammar::Impl {
     if (type && type->type != JsonValue::Type::String) throw SchemaError("type must be a single type name");
     if (int(en != nullptr) + int(cn != nullptr) + int(any != nullptr) > 1) throw SchemaError("use only one of enum, const and anyOf");
     if (any && type) throw SchemaError("type next to anyOf is not supported");
+    if (any || cn || en) {
+      for (const auto& m : sc.members)
+        if (m.first != "title" && m.first != "description" && m.first != "$schema" && m.first != "enum" && m.first != "const" &&
+            m.first != "anyOf" && !(m.first == "type" && !any))
+          throw SchemaError("keyword \"" + m.first + "\" can not be combined with enum, const or anyOf");
+    }
     if (any) {
       if (any->type != JsonValue::Type::Array || any->items.empty()) throw SchemaError("anyOf must be a non-empty array");
       std::vector<Frag> alts;
@@ -612,6 +619,7 @@ TokenMasker::TokenMasker(Grammar& grammar, std::vector<std::string> vocab, std::
   vocab_ = vocab;
   for (std::size_t id = 0; id < vocab.size(); ++id) {
     if (std::int64_t(id) == eos || vocab[id].empty()) continue;
+    if (vocab[id].size() > 4096) throw std::invalid_argument("a token longer than 4096 bytes is not supported");
     if (vocab[id].size() == 1) have[static_cast<unsigned char>(vocab[id][0])] = true;
     int cur = 0;
     for (unsigned char b : vocab[id]) {

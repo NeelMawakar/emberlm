@@ -11,7 +11,8 @@
 // required, additionalProperties (false only), items, minItems, maxItems, minLength, maxLength, enum, const,
 // anyOf, and the annotations title, description and $schema. Anything else is rejected with a SchemaError,
 // never silently ignored. Replies are compact JSON (no whitespace); properties come in the order the schema
-// lists them, and properties not in the schema are never produced. Strings may hold any valid UTF-8 and every
+// lists them, and properties not in the schema are never produced. The token list of every automaton state is cached
+// and the cache has no size limit (about one entry per vocabulary token per state; long bounded strings mean many states). Strings may hold any valid UTF-8 and every
 // JSON escape. minLength and maxLength count code points (an escape counts as one).
 
 #include <cstdint>
@@ -42,7 +43,7 @@ struct JsonValue {
   const JsonValue* find(std::string_view key) const;
 };
 
-// Strict RFC 8259 parser (nesting at most 64 deep, no trailing text). Throws std::invalid_argument.
+// Strict RFC 8259 parser (nesting below 64 deep, no trailing text, duplicate property names refused). Throws std::invalid_argument.
 JsonValue parse_json(std::string_view text);
 std::string to_json(const JsonValue& v);  // compact form
 
@@ -117,7 +118,7 @@ struct StructuredResult {
 
 // Like generate(), but each token is chosen among those the grammar allows. If the masker has every single-byte
 // token, tokens are only allowed while the reply can still be finished in the tokens that remain, so the result
-// is complete whenever generation was not stopped by `on_token`. Throws std::invalid_argument if even the shortest
+// is complete whenever generation was not stopped by `on_token`. Throws std::invalid_argument (unless max_new is 0) if even the shortest
 // valid reply does not fit in the tokens available (min(max_new, room left in the context)), or for the same bad
 // arguments as generate(); std::logic_error if no token is allowed (only when the guarantee does not apply).
 StructuredResult generate_structured(const Model& model, std::span<const std::int32_t> prompt, std::size_t max_new,
