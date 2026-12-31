@@ -2,7 +2,7 @@
 
 A language model inference engine written from scratch in C++20. It runs transformer models on an ordinary CPU, with no machine learning framework underneath.
 
-**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: a paged KV cache with shared prompt prefixes, GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below), integer kernels (int8 activations with integer dot products, `--int-act 1`) and a memory-mapped, checksummed quantized file format (`ember_quantize`) and chunked prompt processing (`--prefill-chunk`). [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** foundation, reference models, tensor kernels, forward pass and text generation (tokenizer, KV cache, sampling) done; quantization, threads and speculative decoding done; the server (continuous batching scheduler and HTTP streaming) and the benchmark command are done, so **Version 1 is complete**. Version 2 so far: a paged KV cache with shared prompt prefixes, GPT-2 (model, converter, tokenizer; the published weights are unchecked, see below), integer kernels (int8 activations with integer dot products, `--int-act 1`) and a memory-mapped, checksummed quantized file format (`ember_quantize`), chunked prompt processing (`--prefill-chunk`) and speculative sampling (`generate_speculative_sampled`). [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -342,8 +342,8 @@ model; the benchmark roadmap item will revisit it. "Weight bytes" counts what is
 `ember::generate_speculative(target, draft, prompt, max_new, k, &stats)` (`include/ember/speculative.hpp`): a small draft model
 guesses `k` tokens one at a time, the target model processes `[last token, guesses...]` in one forward pass, and the longest prefix of
 guesses that equals the target's own greedy choice is kept, plus one more token from the target (its correction, or a bonus if all guesses were right).
-Every round therefore emits at least one token. Both KV caches are cut back to the accepted length after each round. Only the greedy case is implemented
-(Leviathan et al. 2023 and Chen et al. 2023 also give a rejection rule for sampling; it is not done here).
+Every round therefore emits at least one token. Both KV caches are cut back to the accepted length after each round.
+Sampling (temperature and top-p) is the next section.
 
 **Greedy output is identical to plain decoding.** `tests/test_speculative.cpp` compares the tokens with `generate()` for four drafts (an unrelated random model,
 the target itself, a 4-bit copy of the target, a smaller model), prompts of several lengths and k from 0 to 20, and checks the stopping rules (`max_new`, callback, full context,
@@ -366,6 +366,25 @@ size of model, so it agrees with the small model only about half the time. And o
 k+1 positions costs close to k+1 single steps, whereas speculative decoding pays off when a single step is dominated by reading weights, which verification then shares.
 So the technique's premise (a pass over several positions costs little more than a pass over one) does not hold for this model on this machine. A larger target, a better-matched draft, or a memory-bound
 setting could change that; none was measured. Timing on this VM varies by 10 to 20% between runs.
+
+### Speculative sampling
+
+`ember::generate_speculative_sampled(target, draft, prompt, max_new, k, cfg, &stats)` handles temperature and top-p with the rejection rule of
+Leviathan et al. and Chen et al. The draft draws each guess `d` from its own distribution `q`; the target's distribution at that place is `p` (both
+come from `Sampler::distribution` with the same config). The guess is kept with probability `min(1, p(d)/q(d))`; at the first rejection a replacement
+is drawn from `max(0, p - q)` normalised and the round ends; if all guesses are kept, a bonus token is drawn from the target's last row. The rule itself
+is `speculative_verify(p, q, guesses, rng)`, a function of plain probability vectors so it can be tested without a model. The result is a sample from
+the target's distribution, not the same tokens that `generate()` gives for the same seed (the random numbers are consumed differently). With
+temperature 0 the distributions are one-hot and the output equals greedy decoding (tested).
+
+Tests (`tests/test_speculative_sampling.cpp`, fixed seeds, so they are deterministic):
+- `speculative_verify` is run 200,000 times for seven (p, q) pairs (overlapping, equal, disjoint supports, zeros in p as a top-p nucleus gives, zeros in q, a much sharper draft, a one-hot target) and the emitted token is compared with `p` by a chi-square test (cells with expected count under 5 pooled, threshold df + 6 sqrt(2 df) + 20, i.e. a false alarm far below 1e-6 for random seeds; the seeds are fixed). Tokens with `p = 0` must never appear.
+- Two plausible mistakes (keeping every guess; redrawing from `p` instead of the residual on rejection) fail the same chi-square statistic on one example, so the statistic can tell such errors apart. The other tests were not run against wrong rules.
+- With distributions that depend on the previous guess, for rounds in which the first guess was kept, the second emitted token is compared with `p(. | first token)` for each first token (400,000 rounds); the token after a replacement is not covered by this test.
+- With real (random-weight) models, the joint distribution of the first three tokens over 30,000 seeds is compared with the exact joint computed from plain forward passes, for T=1 with k=3, T=0.7 with top-p 0.9 with k=2, and T=1.5 with k=1 (each run asks for k+2 tokens, so the round has k guesses), with an unrelated draft; each run checks that guesses were both accepted and rejected.
+
+These show the output distribution is unchanged to the statistical power of those sample sizes; they cannot prove exactness (a test cannot distinguish a probability off by less than about 1%). The identity behind them is `P(emit x) = q(x) min(1, p(x)/q(x)) + P(reject) * residual(x) = p(x)`.
+No speed figure is given for sampling: the greedy measurement above already shows no speedup on this CPU, and the sampled rule only changes acceptance rates, which I have not measured on a trained model.
 
 ## Benchmarks
 
